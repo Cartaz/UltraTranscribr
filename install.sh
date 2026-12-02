@@ -3,7 +3,8 @@
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV="$ROOT/.venv"
+INSTALL_DIR="${ULTRATRANSCRIBR_INSTALL_DIR:-$HOME/Programmi/UltraTranscribr}"
+VENV="$INSTALL_DIR/.venv"
 CACHE="$ROOT/.cache"
 WCPP="$CACHE/whisper.cpp"
 # Revisione whisper.cpp validata su Arc (SYCL, oneAPI 2026.0) con la patch dei
@@ -12,6 +13,10 @@ WHISPER_DEFAULT_REF="284029c07012d2000941a08d38a31ffb71f4734e"
 WHISPER_REF="${ULTRATRANSCRIBR_WHISPER_REF:-$WHISPER_DEFAULT_REF}"
 ONEAPI="/opt/intel/oneapi"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+BIN_DIR="${ULTRATRANSCRIBR_BIN_DIR:-$HOME/.local/bin}"
+INSTALLED_BIN="$INSTALL_DIR/ultratranscribr"
+BIN_SYMLINK="$BIN_DIR/ultratranscribr"
+RUST_ONLY="${ULTRATRANSCRIBR_RUST_ONLY:-0}"
 REQ_MARKER="$VENV/.ultratranscribr-requirements.sha256"
 BUILD_MARKER="$VENV/.ultratranscribr-whisper-build.sha256"
 WHISPER_REVISION_MARKER="$VENV/.ultratranscribr-whisper-revision"
@@ -48,27 +53,16 @@ _requirements_imports_probe() {
   "$VENV/bin/python" - <<PY
 from importlib.metadata import version
 
-import PySide6
-from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtQml import QQmlApplicationEngine
-from PySide6.QtQuick import QQuickWindow
-import dbus_next
 import demucs_infer
 import huggingface_hub
 import numpy
-import pulsectl
 import pyannote.audio
-import sounddevice
 import soundfile
 import torch
 import torchaudio
 
 assert version("torch").split("+")[0] == "$TORCH_VERSION"
 assert version("torchaudio").split("+")[0] == "$TORCHAUDIO_VERSION"
-# TorchCodec is a declared pyannote dependency, but UltraTranscribr passes
-# already-decoded waveforms to Community-1 and never invokes TorchCodec.
-# Validate the installed distribution version without loading its native codec
-# extension, which may legitimately be unavailable with the XPU torch build.
 assert version("torchcodec").split("+")[0] == "$TORCHCODEC_VERSION"
 assert "+xpu" in torch.__version__, torch.__version__
 PY
@@ -338,6 +332,30 @@ print("VAD:", manager.get_vad_model_path())
 PY
 }
 
+build_and_install_rust() {
+  export PATH="$HOME/.cargo/bin:$PATH"
+  command -v cargo >/dev/null 2>&1 || die "cargo (Rust toolchain) non trovato"
+  log "Compilazione binaria Rust (release --locked)..."
+  (cd "$ROOT" && cargo build --release --locked) \
+    || die "Build Rust ultratranscribr fallita"
+  mkdir -p "$INSTALL_DIR" "$BIN_DIR"
+  install -Dm755 "$ROOT/target/release/ultratranscribr" "$INSTALLED_BIN"
+  ln -sfn "$INSTALLED_BIN" "$BIN_SYMLINK"
+
+  # Sync minimal XPU worker scripts & assets into INSTALL_DIR when installing out-of-tree
+  if [[ "$(realpath "$ROOT")" != "$(realpath "$INSTALL_DIR")" ]]; then
+    rm -rf "$INSTALL_DIR/core" "$INSTALL_DIR/config" "$INSTALL_DIR/assets" "$INSTALL_DIR/patches"
+    cp -a "$ROOT/core" "$INSTALL_DIR/core"
+    cp -a "$ROOT/config" "$INSTALL_DIR/config"
+    cp -a "$ROOT/assets" "$INSTALL_DIR/assets"
+    cp -a "$ROOT/patches" "$INSTALL_DIR/patches"
+    install -Dm644 "$ROOT/requirements.txt" "$INSTALL_DIR/requirements.txt"
+    install -Dm644 "$ROOT/requirements-xpu.txt" "$INSTALL_DIR/requirements-xpu.txt"
+    install -Dm644 "$ROOT/requirements-qwen.txt" "$INSTALL_DIR/requirements-qwen.txt"
+  fi
+  log "Installato binario: $INSTALLED_BIN (symlink: $BIN_SYMLINK)"
+}
+
 install_desktop_integration() {
   local applications_dir="$DATA_HOME/applications"
   local icon_root="$DATA_HOME/icons/hicolor"
@@ -352,10 +370,11 @@ install_desktop_integration() {
 [Desktop Entry]
 Type=Application
 Name=UltraTranscribr
-Comment=Trascrizione audio accelerata Intel SYCL/XPU
-Exec=$VENV/bin/python $ROOT/main.py
-Path=$ROOT
+Comment=Trascrizione audio nativa Rust accelerata Intel SYCL/XPU
+Exec=$INSTALLED_BIN
+Path=$INSTALL_DIR
 Icon=ultratranscribr
+StartupWMClass=com.ultratranscribr.app
 Terminal=false
 Categories=AudioVideo;Audio;Utility;
 StartupNotify=true
@@ -385,34 +404,39 @@ run_environment_check() {
 }
 
 main() {
-  echo "=== UltraTranscribr / Intel SYCL + PyTorch XPU ==="
+  echo "=== UltraTranscribr (Rust) / Intel SYCL + PyTorch XPU ==="
 
-  local py
-  py="$(find_python)" || die "Python 3.12+ non trovato"
-  [[ -f "$ONEAPI/setvars.sh" ]] || die "Intel oneAPI non trovato in $ONEAPI"
-  command -v git >/dev/null || die "git non trovato"
-  command -v cmake >/dev/null || die "cmake non trovato"
   command -v ffmpeg >/dev/null || die "ffmpeg non trovato"
   command -v sha256sum >/dev/null || die "sha256sum non trovato"
-  command -v ldd >/dev/null || die "ldd non trovato"
 
-  if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -V >/dev/null 2>&1; then
-    log "Creo ambiente virtuale Python."
-    rm -rf "$VENV"
-    "$py" -m venv "$VENV"
-  fi
-
-  install_python_dependencies
-  install_qwen_dependencies
-  remove_legacy_parakeet_runtime
-  build_whisper_stack
-  ensure_default_models
+  build_and_install_rust
   install_desktop_integration
   chmod +x "$ROOT/install.sh"
-  run_environment_check
+
+  if [[ "$RUST_ONLY" != "1" ]]; then
+    local py
+    py="$(find_python)" || die "Python 3.12+ non trovato"
+    [[ -f "$ONEAPI/setvars.sh" ]] || die "Intel oneAPI non trovato in $ONEAPI"
+    command -v git >/dev/null || die "git non trovato"
+    command -v cmake >/dev/null || die "cmake non trovato"
+    command -v ldd >/dev/null || die "ldd non trovato"
+
+    if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -V >/dev/null 2>&1; then
+      log "Creo ambiente virtuale Python per worker XPU (Qwen/Community-1/Demucs) e whisper-server."
+      rm -rf "$VENV"
+      "$py" -m venv "$VENV"
+    fi
+
+    install_python_dependencies
+    install_qwen_dependencies
+    remove_legacy_parakeet_runtime
+    build_whisper_stack
+    ensure_default_models
+    run_environment_check
+  fi
 
   echo "Installazione completata."
-  echo "Avvio: $VENV/bin/python $ROOT/main.py"
+  echo "Avvio: $INSTALLED_BIN"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

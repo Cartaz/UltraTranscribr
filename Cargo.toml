@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ut-core",
+    "crates/ut-infra",
+    "crates/ut-ui",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "5.5.0"
+
+[workspace.dependencies]
+# Shared suite crates
+suite-platform = { path = "../rust-suite-common/crates/suite-platform" }
+suite-dbus = { path = "../rust-suite-common/crates/suite-dbus" }
+suite-process = { path = "../rust-suite-common/crates/suite-process" }
+suite-ui = { path = "../rust-suite-common/crates/suite-ui" }
+
+# Core / Domain
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+jiff = "0.2"
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4"] }
+
+# Infra / Async / Audio / D-Bus
+tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "signal", "macros", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tempfile = "3.15"
+zbus = { version = "5.5", default-features = false, features = ["tokio"] }
+ksni = { version = "0.3", default-features = false, features = ["tokio", "blocking"] }
+libc = "0.2"
+libpulse-binding = "2.28"
+libpulse-simple-binding = "2.28"
+flacenc = "0.5"
+claxon = "0.4"
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "aac", "isomp4", "wav", "ogg", "pcm", "vorbis"] }
+
+# UI
+iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "advanced"] }
+tiny-skia = "0.11.4"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
+wayland-client = "0.31"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

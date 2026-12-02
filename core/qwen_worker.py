@@ -321,6 +321,38 @@ def run_stage(
                 raise RuntimeError("L'audio è cambiato durante il calcolo delle voci.")
         finally:
             shutdown_diarization_runtime()
+    elif stage == "demucs":
+        from core.vocal_isolator import isolate_vocals
+
+        vocal_path = isolate_vocals(
+            str(source),
+            model_name="htdemucs",
+            device="xpu",
+            progress_callback=progress,
+        )
+        save(work / "demucs.json", {"vocal_path": str(vocal_path)})
+    elif stage == "diar_legacy":
+        from core.speaker_diarization import (
+            DiarizationModelManager,
+            SpeakerDiarizer,
+            shutdown_diarization_runtime,
+        )
+
+        manager = DiarizationModelManager(diarization_models)
+        diarizer = SpeakerDiarizer(manager)
+        try:
+            output = diarizer.run(
+                source, num_speakers=speakers if speakers > 0 else -1, progress=progress
+            )
+            save(
+                work / "diarization.json",
+                {
+                    "exclusive": output.exclusive_segments,
+                    "regular": output.speaker_segments,
+                },
+            )
+        finally:
+            shutdown_diarization_runtime()
     progress(100)
 
 
@@ -337,6 +369,8 @@ def main():
             "qwen",
             "combine",
             "diar",
+            "demucs",
+            "diar_legacy",
         ],
         required=True,
     )
