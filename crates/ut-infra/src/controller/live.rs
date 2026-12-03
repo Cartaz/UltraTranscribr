@@ -387,7 +387,13 @@ impl AppController {
         self.set_live_status(session, "preparing_backend");
         let cfg = &session.settings;
         let user = match self
-            .ensure_backend(cfg, cfg.vad_filter, false, true, &session.stopping)
+            .ensure_backend(
+                cfg,
+                cfg.vad_filter,
+                self.is_dictating(),
+                true,
+                &session.stopping,
+            )
             .await
         {
             Ok(user) => user,

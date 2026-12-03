@@ -700,8 +700,15 @@ fn tick(state: &mut AppState) -> Task<Message> {
         state.refresh_archive();
         // A finished meeting never takes the place of a review being edited.
         let free = state.review.id().is_none_or(|open| open == id);
-        if completed && state.review.is_settled() && (free || state.view != NavView::Meeting) {
+        let settled = state.review.is_settled();
+        if completed && settled && (free || state.view != NavView::Meeting) {
             tasks.push(open_meeting(state, &id));
+        } else if completed && free && !settled {
+            // The segments on screen no longer exist: what was being typed becomes a draft.
+            match state.review.store_drafts(&ctrl) {
+                Ok(()) => tasks.push(open_meeting(state, &id)),
+                Err(e) => state.notify(e),
+            }
         }
     }
     if state.player_owns(PlayerTarget::Meeting) && ctrl.player.is_playing() {

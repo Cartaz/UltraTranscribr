@@ -44,7 +44,9 @@ def run_stage(
     speakers: int = 0,
     language: str = "en",
 ):
-    language = meeting_language(language)
+    # The other stages do not read the language: any file may be isolated or diarized.
+    if stage in {"prepare", "prepare_diar", "asr", "ctc", "qwen", "combine"}:
+        language = meeting_language(language)
     audio = work / "audio.wav"
     if stage == "download":
         models.dependencies()

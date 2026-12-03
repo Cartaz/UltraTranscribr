@@ -539,7 +539,10 @@ impl AppController {
                 .filter(|_| state.runtime.status == "recording")
                 .ok_or_else(|| "Nessuna riunione in registrazione.".to_string())?
         };
-        self.set_meeting_status(&run, "finishing")?;
+        // The recording must stop even when its new status cannot be written.
+        if let Err(e) = self.set_meeting_status(&run, "finishing") {
+            self.notify_error(format!("Stato della riunione non salvato: {e}"));
+        }
         let ctrl = Arc::clone(self);
         tokio::spawn(async move {
             let (worker, finishing) = (Arc::clone(&ctrl), Arc::clone(&run));
@@ -1048,18 +1051,24 @@ impl AppController {
         let planned = meeting.metadata.acquisition.get("sources");
         let sources: Vec<Value> = infos
             .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                let source_id = format!("source-{}", i + 1);
+            .zip(tracks)
+            .map(|(info, path)| {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                // A track may be missing: its number, not its position, names the source.
+                let source_id = stem.strip_prefix(&format!("{id}-")).unwrap_or(&stem);
                 let mut item = planned
-                    .and_then(|p| p.get(i))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s.get("id").and_then(Value::as_str) == Some(source_id))
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_else(|| {
+                        let number = source_id.trim_start_matches("source-");
                         Map::from_iter([
                             ("id".to_string(), json!(source_id)),
                             ("source".to_string(), json!("recovered")),
-                            ("label".to_string(), json!(format!("Recuperata {}", i + 1))),
+                            ("label".to_string(), json!(format!("Recuperata {number}"))),
                         ])
                     });
                 item.insert("offset_s".to_string(), json!(0.0));
@@ -1183,6 +1192,53 @@ mod tests {
         let sources = meeting.metadata.acquisition["sources"].as_array().unwrap();
         assert_eq!(sources.len(), 2);
         assert!(f.ctrl.meetings.playback_path(&id).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_recovered_track_keeps_its_own_source() {
+        let f = fixture(vec![]).await;
+        let id = f
+            .ctrl
+            .meetings
+            .create(ASR_MODEL, "it", "multisource", "", "realtime", 0)
+            .unwrap();
+        let planned = json!([
+            {"id": "source-1", "source": "microphone", "label": "Microfono"},
+            {"id": "source-2", "source": "system", "label": "Audio di sistema"},
+        ]);
+        f.ctrl.meetings.set_source_recordings(&id, planned).unwrap();
+        let recorder = MicrophoneRecorder::new(
+            format!("{id}-source-2"),
+            f.ctrl.paths.recordings_dir.clone(),
+            CAPTURE_RATE,
+        );
+        recorder.write(&tone(6.0)).unwrap();
+        recorder.abandon();
+        f.ctrl.recover_orphaned_recordings();
+        let meeting = f.ctrl.get_meeting(&id).unwrap();
+        let sources = meeting.metadata.acquisition["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["id"], "source-2");
+        assert_eq!(sources[0]["source"], "system");
+    }
+
+    #[tokio::test]
+    async fn a_recording_stops_even_when_its_status_is_not_writable() {
+        let f = fixture(vec![]).await;
+        let run = Arc::new(MeetingRun {
+            id: "inesistente".to_string(),
+            language: "it".to_string(),
+            speakers: 0,
+            cancel: CancellationToken::new(),
+            tracks: Mutex::new(Vec::new()),
+        });
+        {
+            let mut state = locked(&f.ctrl.meeting);
+            state.active = Some(run);
+            state.runtime.status = "recording".to_string();
+        }
+        f.ctrl.finish_meeting_realtime().unwrap();
+        assert!(!f.ctrl.take_notifications().is_empty());
     }
 
     #[tokio::test]

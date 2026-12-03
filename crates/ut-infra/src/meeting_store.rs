@@ -482,20 +482,18 @@ impl MeetingStore {
     pub fn edit_review_segments(
         &self,
         session_id: &str,
-        edits: &BTreeMap<usize, String>,
+        edits: &BTreeMap<usize, ReviewDraftEdit>,
     ) -> Result<(), String> {
         if edits.is_empty() {
             return Ok(());
         }
         let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_string())?;
         let mut data = self.require_meta(session_id)?;
-        for &idx in edits.keys() {
-            if idx >= data.review_segments.len() {
-                return Err("segmento riunione non valido".to_string());
-            }
+        for (&idx, edit) in edits {
+            require_same_segment(&data, idx, &edit.review_key)?;
         }
         let mut changes = Vec::new();
-        for (&idx, text) in edits {
+        for (&idx, ReviewDraftEdit { text, .. }) in edits {
             let item = &mut data.review_segments[idx];
             if item.text == *text {
                 continue;
@@ -525,6 +523,7 @@ impl MeetingStore {
         &self,
         session_id: &str,
         index: usize,
+        key: &str,
         speaker_id: &str,
     ) -> Result<(), String> {
         let ov = speaker_id.trim();
@@ -533,9 +532,7 @@ impl MeetingStore {
         }
         let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_string())?;
         let mut data = self.require_meta(session_id)?;
-        if index >= data.review_segments.len() {
-            return Err("segmento riunione non valido".to_string());
-        }
+        require_same_segment(&data, index, key)?;
         if !ov.is_empty() {
             let mut known: HashSet<&str> = data
                 .diarization_segments
@@ -993,4 +990,12 @@ fn unix_now_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// A speakers rerun may have replaced the segments an edit was made on.
+fn require_same_segment(data: &MeetingMetadata, index: usize, key: &str) -> Result<(), String> {
+    match data.review_segments.get(index) {
+        Some(row) if review_key(index, row) == key => Ok(()),
+        _ => Err("gli interventi sono cambiati dopo il ricalcolo".to_string()),
+    }
 }

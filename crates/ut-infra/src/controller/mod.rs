@@ -59,6 +59,8 @@ pub struct AppController {
 
     settings: Mutex<Settings>,
     backend_status: Mutex<String>,
+    /// Held while whisper-server starts.
+    backend_start: tokio::sync::Mutex<()>,
     notifications: Mutex<VecDeque<String>>,
     shutting_down: AtomicBool,
     live: Mutex<Vec<Arc<live::LiveSession>>>,
@@ -118,6 +120,7 @@ impl AppController {
             player: Arc::new(NativeAudioPlayer::new()),
             settings: Mutex::new(settings),
             backend_status: Mutex::new(String::new()),
+            backend_start: tokio::sync::Mutex::new(()),
             notifications: Mutex::new(VecDeque::new()),
             shutting_down: AtomicBool::new(false),
             live: Mutex::new(Vec::new()),
@@ -178,6 +181,13 @@ impl AppController {
             if self.active_live_count() > 0 || self.is_file_busy() || self.is_dictating() {
                 return Err(
                     "Ferma le trascrizioni attive prima di modificare il backend.".to_string(),
+                );
+            }
+            // A server still loading would come up with the old settings.
+            if self.whisper.active_users() > 0 {
+                return Err(
+                    "Attendi il caricamento del modello prima di modificare il backend."
+                        .to_string(),
                 );
             }
             self.whisper.stop()?;
@@ -354,6 +364,14 @@ impl AppController {
             }
         };
         self.set_backend_status("Avvio motore");
+        // Who finds another caller loading the model waits for it: the GPU is ours already.
+        let _starting = tokio::select! {
+            guard = self.backend_start.lock() => guard,
+            () = cancel.cancelled() => return Err("Avvio whisper-server annullato".to_string()),
+        };
+        if self.is_shutting_down() {
+            return Err("Chiusura in corso.".to_string());
+        }
         let _gpu = self.gpu_guard.acquire_for_whisper().await.map_err(|e| {
             format!("Attendi la fine della riunione prima di caricare Whisper: {e}")
         })?;

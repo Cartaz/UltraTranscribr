@@ -120,12 +120,22 @@ fn meeting_store_undo_redo_drafts_and_strict_original_verification() {
         )
         .unwrap();
 
+    let edit = |text: &str| {
+        BTreeMap::from([(
+            0,
+            ReviewDraftEdit {
+                text: text.into(),
+                base_text: String::new(),
+                review_key: review_key(0, &seg),
+            },
+        )])
+    };
     // Edit twice quickly -> merges into 1 undo step (10 s merge window)
     store
-        .edit_review_segments(&sid, &BTreeMap::from([(0, "Modifica 1".to_string())]))
+        .edit_review_segments(&sid, &edit("Modifica 1"))
         .unwrap();
     store
-        .edit_review_segments(&sid, &BTreeMap::from([(0, "Modifica 2".to_string())]))
+        .edit_review_segments(&sid, &edit("Modifica 2"))
         .unwrap();
     let loaded = store.get(&sid).unwrap();
     assert_eq!(loaded.metadata.review_segments[0].text, "Modifica 2");

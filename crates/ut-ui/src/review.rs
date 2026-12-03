@@ -62,8 +62,9 @@ pub enum ReviewMsg {
 /// One change to the stored review; writes run one at a time, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReviewWrite {
-    Texts(BTreeMap<usize, String>),
-    Speaker(usize, String),
+    Texts(BTreeMap<usize, ReviewDraftEdit>),
+    /// Segment index, its review key and the speaker.
+    Speaker(usize, String, String),
     Name(String, String),
     Undo,
     Redo,
@@ -73,9 +74,9 @@ impl ReviewWrite {
     fn run(&self, ctrl: &AppController, id: &str) -> Result<(), String> {
         match self {
             Self::Texts(edits) => ctrl.meetings.edit_review_segments(id, edits),
-            Self::Speaker(index, speaker) => ctrl
+            Self::Speaker(index, key, speaker) => ctrl
                 .meetings
-                .set_review_speaker_override(id, *index, speaker),
+                .set_review_speaker_override(id, *index, key, speaker),
             Self::Name(speaker, name) => ctrl.meetings.set_speaker_name(id, speaker, name),
             Self::Undo => ctrl.meetings.undo_review(id, false),
             Self::Redo => ctrl.meetings.undo_review(id, true),
@@ -315,8 +316,26 @@ impl ReviewState {
 
     /// Replaces the stored meeting, keeping position and unsaved edits.
     pub fn reload(&mut self, loaded: LoadedMeeting) {
-        self.loaded = Some(Arc::new(loaded));
+        self.replace(Arc::new(loaded));
+    }
+
+    fn replace(&mut self, loaded: Arc<LoadedMeeting>) {
+        // An edit must not move to another segment; its draft stays stored for recovery.
+        if let Some(old) = &self.loaded {
+            self.edits
+                .retain(|&index, _| old.review_keys.get(index) == loaded.review_keys.get(index));
+        }
+        self.loaded = Some(loaded);
         self.rebuild();
+    }
+
+    /// Keeps the unsaved edits as drafts before the segments change under them.
+    pub fn store_drafts(&mut self, ctrl: &AppController) -> Result<(), String> {
+        let Some(id) = self.id().map(str::to_string) else {
+            return Ok(());
+        };
+        self.revision += 1;
+        ctrl.save_meeting_drafts(&id, &self.drafts(), &self.owner, self.revision)
     }
 
     pub fn close(&mut self) {
@@ -630,8 +649,13 @@ impl ReviewState {
 
     fn enqueue_texts(&mut self) {
         if self.is_dirty() {
-            self.enqueue(ReviewWrite::Texts(self.edits.clone()));
+            self.enqueue(ReviewWrite::Texts(self.drafts()));
         }
+    }
+
+    fn forget_saved(&mut self, saved: &BTreeMap<usize, ReviewDraftEdit>) {
+        self.edits
+            .retain(|index, text| saved.get(index).map(|e| &e.text) != Some(text));
     }
 
     fn enqueue_names(&mut self) {
@@ -699,8 +723,7 @@ impl ReviewState {
         match result {
             Ok(loaded) => {
                 if let ReviewWrite::Texts(saved) = write {
-                    self.edits
-                        .retain(|index, text| saved.get(index) != Some(text));
+                    self.forget_saved(saved);
                 }
                 if let ReviewWrite::Name(speaker, name) = write
                     && self.name_drafts.get(speaker) == Some(name)
@@ -708,8 +731,7 @@ impl ReviewState {
                     self.name_drafts.remove(speaker);
                 }
                 self.save_error = false;
-                self.loaded = Some(loaded);
-                self.rebuild();
+                self.replace(loaded);
                 task = self.schedule_checkpoint();
             }
             // A refused undo stored nothing: pending writes continue.
@@ -751,17 +773,15 @@ impl ReviewState {
             if let ReviewWrite::Name(speaker, _) = &write {
                 self.name_drafts.remove(speaker);
             }
-            if let ReviewWrite::Texts(saved) = write {
-                self.edits
-                    .retain(|index, text| saved.get(index) != Some(text));
+            if let ReviewWrite::Texts(saved) = &write {
+                self.forget_saved(saved);
             }
         }
         if !self.is_dirty() {
             return Ok(());
         }
-        self.revision += 1;
-        ctrl.save_meeting_drafts(&id, &self.drafts(), &self.owner, self.revision)?;
-        ReviewWrite::Texts(self.edits.clone()).run(ctrl, &id)?;
+        self.store_drafts(ctrl)?;
+        ReviewWrite::Texts(self.drafts()).run(ctrl, &id)?;
         self.edits.clear();
         self.revision += 1;
         ctrl.save_meeting_drafts(&id, &BTreeMap::new(), &self.owner, self.revision)
@@ -799,7 +819,13 @@ impl ReviewState {
             }
             ReviewMsg::Edit(index, action) => self.edit(index, action),
             ReviewMsg::SetSpeaker(index, choice) => {
-                self.enqueue(ReviewWrite::Speaker(index, choice.value));
+                let key = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|m| m.review_keys.get(index).cloned());
+                if let Some(key) = key {
+                    self.enqueue(ReviewWrite::Speaker(index, key, choice.value));
+                }
                 self.pump(ctrl)
             }
             ReviewMsg::EditName(speaker, name) => {
@@ -1189,7 +1215,7 @@ mod tests {
         f.type_into(0, "X");
         f.review.pending_open = Some("altra".to_string());
         f.review.enqueue(ReviewWrite::Undo);
-        let write = ReviewWrite::Texts(f.review.edits.clone());
+        let write = ReviewWrite::Texts(f.review.drafts());
         let id = f.id.clone();
         let mut effects = Vec::new();
         let _ = f
@@ -1200,6 +1226,31 @@ mod tests {
         assert!(f.review.queue.is_empty());
         assert!(f.review.pending_open.is_none());
         assert!(matches!(&effects[..], [ReviewEffect::Toast(_)]));
+    }
+
+    #[test]
+    fn edits_never_move_to_another_segment_after_a_rerun() {
+        let mut f = fixture(3);
+        f.type_into(1, "bozza ");
+        f.review
+            .name_drafts
+            .insert("SPEAKER_00".into(), "Anna".into());
+        let keys = f.review.loaded.as_ref().unwrap().review_keys.clone();
+        let stale = ReviewWrite::Texts(f.review.drafts());
+        let speaker = ReviewWrite::Speaker(1, keys[1].clone(), "SPEAKER_00".into());
+        // The rerun merges the first two segments: row 1 is now another one.
+        let segments = vec![segment(0, "Intervento 0 1"), segment(2, "Intervento 2")];
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        assert!(stale.run(&f.ctrl, &f.id).is_err());
+        assert!(speaker.run(&f.ctrl, &f.id).is_err());
+        f.review.store_drafts(&f.ctrl).unwrap();
+        f.review.open(f.ctrl.get_meeting(&f.id), false);
+        assert!(f.review.is_settled());
+        assert!(f.review.recovered_drafts.contains("bozza Intervento 1"));
+        assert_eq!(f.stored(1), "Intervento 2");
     }
 
     #[test]

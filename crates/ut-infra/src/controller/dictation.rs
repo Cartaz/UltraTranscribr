@@ -27,6 +27,8 @@ const STEP: usize = samples(DictationDefaults::STEP_MS);
 const MIN_AUDIO: usize = samples(DictationDefaults::MIN_AUDIO_MS);
 const FRAME: usize = RATE / 10;
 const SPEECH_MARGIN: usize = RATE * 3 / 10;
+/// Silence kept on each side of a shortened pause.
+const PAUSE_KEPT: usize = RATE;
 
 const fn samples(ms: u32) -> usize {
     RATE * ms as usize / 1000
@@ -290,6 +292,22 @@ impl AppController {
 
     async fn dictation_loop(&self, session: &Arc<DictationSession>) -> Result<(), String> {
         let mut window = DictationWindow::default();
+        let result = self.dictation_requests(session, &mut window).await;
+        if session.abort.is_cancelled() {
+            return Ok(());
+        }
+        // Also after a failure: what was recognised so far is still typed.
+        let last = window.committer.finalize();
+        publish(session, &last);
+        session.emit(DictationEvent::Final(last.committed_text));
+        result
+    }
+
+    async fn dictation_requests(
+        &self,
+        session: &Arc<DictationSession>,
+        window: &mut DictationWindow,
+    ) -> Result<(), String> {
         loop {
             let reader = Arc::clone(session);
             let chunk = tokio::task::spawn_blocking(move || {
@@ -309,7 +327,7 @@ impl AppController {
                         window.append(&more);
                     }
                     if window.wants_request() {
-                        self.dictation_step(session, &mut window, false).await?;
+                        self.dictation_step(session, window, false).await?;
                     }
                 }
                 None if session.buffer.is_input_closed() && session.buffer.qsize() == 0 => break,
@@ -320,14 +338,8 @@ impl AppController {
             return Ok(()); // Already reported by the capture.
         }
         if window.has_new_audio {
-            self.dictation_step(session, &mut window, true).await?;
+            self.dictation_step(session, window, true).await?;
         }
-        if session.abort.is_cancelled() {
-            return Ok(());
-        }
-        let last = window.committer.finalize();
-        publish(session, &last);
-        session.emit(DictationEvent::Final(last.committed_text));
         Ok(())
     }
 
@@ -422,6 +434,8 @@ impl DictationWindow {
             self.has_new_audio = false;
             if self.committer.segment_is_empty() {
                 self.trim_leading_silence();
+            } else {
+                self.trim_pause();
             }
         }
         false
@@ -433,6 +447,18 @@ impl DictationWindow {
             None => self.audio.len().saturating_sub(SPEECH_MARGIN),
         };
         self.audio.drain(..keep_from);
+    }
+
+    /// Shortens a long pause after speech: sending minutes of it would be slow and invite
+    /// hallucinations. What is cut lies after every word already recognised.
+    fn trim_pause(&mut self) {
+        let speech_end = voiced_frames(&self.audio)
+            .last()
+            .map_or(0, |frame| (frame + 1) * FRAME);
+        if self.audio.len() - speech_end > 2 * PAUSE_KEPT {
+            self.audio
+                .drain(speech_end + PAUSE_KEPT..self.audio.len() - PAUSE_KEPT);
+        }
     }
 
     fn accept(
@@ -521,6 +547,46 @@ mod tests {
         assert_eq!(w.audio.len(), SPEECH_MARGIN);
         w.append(&voice(1.0));
         assert!(w.prepare(false));
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_keeps_the_recognised_text() {
+        use crate::controller::test_support::{fixture, text_reply, tone};
+        let f = fixture(vec![text_reply("ciao a tutti"), None]).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = f.ctrl.new_dictation_session(tx).unwrap();
+        let feeder = Arc::clone(&session);
+        let feed = async {
+            feeder.buffer.put(tone(2.0)).unwrap();
+            while f.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            feeder.buffer.put(tone(2.0)).unwrap();
+        };
+        let (result, ()) = tokio::join!(f.ctrl.dictation_loop(&session), feed);
+        assert!(result.is_err());
+        let mut last = None;
+        while let Ok(event) = rx.try_recv() {
+            last = Some(event);
+        }
+        assert_eq!(last, Some(DictationEvent::Final("ciao a tutti".into())));
+    }
+
+    #[test]
+    fn a_long_pause_after_speech_is_shortened() {
+        let mut w = DictationWindow::default();
+        w.append(&voice(3.0));
+        assert!(w.prepare(false));
+        w.accept("prima frase", &[], false);
+        for _ in 0..300 {
+            w.append(&vec![0.0; RATE]);
+            assert!(!w.prepare(false));
+        }
+        assert!(w.audio.len() <= RATE * 5);
+        w.append(&voice(1.0));
+        assert!(w.prepare(false));
+        assert!(w.audio[..RATE * 3].iter().all(|s| *s > 0.0), "speech kept");
     }
 
     #[test]

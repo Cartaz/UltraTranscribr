@@ -60,6 +60,10 @@ impl NativeAudioPlayer {
         self.stop_worker();
         let duration = path.as_deref().map(probe_duration_s).unwrap_or(0.0);
         self.shared.position_ms.store(0, Ordering::Relaxed);
+        // A seek requested while paused belongs to the previous recording.
+        if let Ok(mut restart) = self.shared.restart.lock() {
+            *restart = None;
+        }
         self.shared
             .duration_ms
             .store((duration * 1000.0) as u64, Ordering::Relaxed);
@@ -322,4 +326,18 @@ fn playback_loop(shared: &Shared, path: &std::path::Path) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_recording_starts_from_its_beginning() {
+        let player = NativeAudioPlayer::new();
+        player.seek_seconds(2400.0);
+        player.load(None);
+        assert_eq!(player.position_seconds(), 0.0);
+        assert_eq!(*player.shared.restart.lock().unwrap(), None);
+    }
 }
