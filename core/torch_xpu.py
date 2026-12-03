@@ -12,7 +12,7 @@ import os
 import threading
 from typing import Any
 
-from config.constants import SYCLDefaults
+from config.constants import ONEAPI_DEVICE_SELECTOR
 from core.exceptions import GPUNotAvailableError
 
 logger = logging.getLogger(__name__)
@@ -71,7 +71,7 @@ class TorchXpuRuntime:
 
             os.environ.setdefault(
                 "ONEAPI_DEVICE_SELECTOR",
-                SYCLDefaults.ONEAPI_DEVICE_SELECTOR,
+                ONEAPI_DEVICE_SELECTOR,
             )
             try:
                 torch = _import_torch()

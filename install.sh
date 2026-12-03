@@ -3,7 +3,8 @@
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV="$ROOT/.venv"
+INSTALL_DIR="${ULTRATRANSCRIBR_INSTALL_DIR:-$HOME/Programmi/UltraTranscribr}"
+VENV="$INSTALL_DIR/.venv"
 CACHE="$ROOT/.cache"
 WCPP="$CACHE/whisper.cpp"
 # Revisione whisper.cpp validata su Arc (SYCL, oneAPI 2026.0) con la patch dei
@@ -12,6 +13,10 @@ WHISPER_DEFAULT_REF="284029c07012d2000941a08d38a31ffb71f4734e"
 WHISPER_REF="${ULTRATRANSCRIBR_WHISPER_REF:-$WHISPER_DEFAULT_REF}"
 ONEAPI="/opt/intel/oneapi"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+BIN_DIR="${ULTRATRANSCRIBR_BIN_DIR:-$HOME/.local/bin}"
+INSTALLED_BIN="$INSTALL_DIR/ultratranscribr"
+BIN_SYMLINK="$BIN_DIR/ultratranscribr"
+RUST_ONLY="${ULTRATRANSCRIBR_RUST_ONLY:-0}"
 REQ_MARKER="$VENV/.ultratranscribr-requirements.sha256"
 BUILD_MARKER="$VENV/.ultratranscribr-whisper-build.sha256"
 WHISPER_REVISION_MARKER="$VENV/.ultratranscribr-whisper-revision"
@@ -48,27 +53,16 @@ _requirements_imports_probe() {
   "$VENV/bin/python" - <<PY
 from importlib.metadata import version
 
-import PySide6
-from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtQml import QQmlApplicationEngine
-from PySide6.QtQuick import QQuickWindow
-import dbus_next
 import demucs_infer
 import huggingface_hub
 import numpy
-import pulsectl
 import pyannote.audio
-import sounddevice
 import soundfile
 import torch
 import torchaudio
 
 assert version("torch").split("+")[0] == "$TORCH_VERSION"
 assert version("torchaudio").split("+")[0] == "$TORCHAUDIO_VERSION"
-# TorchCodec is a declared pyannote dependency, but UltraTranscribr passes
-# already-decoded waveforms to Community-1 and never invokes TorchCodec.
-# Validate the installed distribution version without loading its native codec
-# extension, which may legitimately be unavailable with the XPU torch build.
 assert version("torchcodec").split("+")[0] == "$TORCHCODEC_VERSION"
 assert "+xpu" in torch.__version__, torch.__version__
 PY
@@ -85,8 +79,10 @@ requirements_imports_ok() {
 requirements_key() {
   {
     "$VENV/bin/python" --version 2>&1
-    printf '%s\n' "$TORCH_VERSION" "$TORCHAUDIO_VERSION" "$TORCHCODEC_VERSION"
-    sha256sum "$ROOT/requirements.txt" "$ROOT/requirements-xpu.txt"
+    printf '%s\n' "$TORCH_VERSION" "$TORCHAUDIO_VERSION" "$TORCHCODEC_VERSION" \
+      "qwen=$INSTALL_QWEN"
+    sha256sum "$ROOT/requirements.txt" "$ROOT/requirements-xpu.txt" \
+      "$ROOT/requirements-qwen.txt"
   } | sha256sum | awk '{print $1}'
 }
 
@@ -116,14 +112,14 @@ write_torch_constraints() {
 install_qwen_dependencies() {
   [[ "$INSTALL_QWEN" == "1" ]] || return 0
   log "Preparazione componenti per il motore delle riunioni..."
-  write_torch_constraints
   "$VENV/bin/pip" install -c "$TORCH_CONSTRAINTS" -r "$ROOT/requirements-qwen.txt"
-  # Check the optional stack without loading weights or starting GPU inference.
-  (cd "$ROOT" && "$VENV/bin/python" - <<'PY'
-from core.qwen_models import QwenModelManager
-QwenModelManager().dependencies()
-PY
-  ) || die "Verifica componenti riunioni fallita"
+}
+
+qwen_dependencies_ok() {
+  [[ "$INSTALL_QWEN" == "1" ]] || return 0
+  # Checks the installed versions without loading weights or touching the GPU.
+  (cd "$ROOT" && "$VENV/bin/python" -c \
+    'from core.qwen_models import QwenModelManager; QwenModelManager().dependencies()')
 }
 
 install_python_dependencies() {
@@ -131,7 +127,8 @@ install_python_dependencies() {
   key="$(requirements_key)"
   if [[ -f "$REQ_MARKER" ]] \
      && [[ "$(cat "$REQ_MARKER")" == "$key" ]] \
-     && requirements_imports_ok; then
+     && requirements_imports_ok \
+     && qwen_dependencies_ok >/dev/null 2>&1; then
     log "Dipendenze Python/XPU invariate: salto pip install."
     return
   fi
@@ -154,28 +151,22 @@ install_python_dependencies() {
   write_torch_constraints
   "$VENV/bin/pip" install -c "$TORCH_CONSTRAINTS" -r "$ROOT/requirements-xpu.txt"
 
+  install_qwen_dependencies
+
   requirements_imports_ok verbose \
     || die "Verifica dipendenze PyTorch XPU/pyannote/Demucs fallita"
+  qwen_dependencies_ok || die "Verifica componenti riunioni fallita"
   key="$(requirements_key)"
   printf '%s\n' "$key" > "$REQ_MARKER"
 }
 
-verify_installed_sycl_binary() {
-  local binary="$1"
-  cd "$ROOT"
-  env -u LD_LIBRARY_PATH "$VENV/bin/python" - "$binary" <<'PY'
-import sys
-from pathlib import Path
-
-from core.whisper_gpu_detect import verify_sycl_binary
-
-binary = sys.argv[1]
-raise SystemExit(0 if verify_sycl_binary(binary, Path.cwd()) else 1)
-PY
+# The application builds the isolated oneAPI environment of whisper-server.
+run_app_command() {
+  env -u LD_LIBRARY_PATH ULTRATRANSCRIBR_ROOT="$INSTALL_DIR" "$INSTALLED_BIN" "$@"
 }
 
 verify_installed_whisper() {
-  verify_installed_sycl_binary "$VENV/bin/whisper-server"
+  run_app_command --check-whisper
 }
 
 remove_legacy_parakeet_runtime() {
@@ -326,16 +317,28 @@ build_whisper_stack() (
   build_whisper_runtime "$key" "$WHISPER_REVISION"
 )
 
-ensure_default_models() {
-  cd "$ROOT"
-  "$VENV/bin/python" - <<'PY'
-from config.constants import ProcessDefaults
-from core.whisper_models import WhisperModelManager
+build_and_install_rust() {
+  export PATH="$HOME/.cargo/bin:$PATH"
+  command -v cargo >/dev/null 2>&1 || die "cargo (Rust toolchain) non trovato"
+  log "Compilazione binaria Rust (release --locked)..."
+  (cd "$ROOT" && cargo build --release --locked) \
+    || die "Build Rust ultratranscribr fallita"
+  mkdir -p "$INSTALL_DIR" "$BIN_DIR"
+  install -Dm755 "$ROOT/target/release/ultratranscribr" "$INSTALLED_BIN"
+  ln -sfn "$INSTALLED_BIN" "$BIN_SYMLINK"
 
-manager = WhisperModelManager()
-print("ASR:", manager.get_model_path(ProcessDefaults.MODEL_SIZE))
-print("VAD:", manager.get_vad_model_path())
-PY
+  # Sync minimal XPU worker scripts & assets into INSTALL_DIR when installing out-of-tree
+  if [[ "$(realpath "$ROOT")" != "$(realpath "$INSTALL_DIR")" ]]; then
+    rm -rf "$INSTALL_DIR/core" "$INSTALL_DIR/config" "$INSTALL_DIR/assets" "$INSTALL_DIR/patches"
+    cp -a "$ROOT/core" "$INSTALL_DIR/core"
+    cp -a "$ROOT/config" "$INSTALL_DIR/config"
+    cp -a "$ROOT/assets" "$INSTALL_DIR/assets"
+    cp -a "$ROOT/patches" "$INSTALL_DIR/patches"
+    install -Dm644 "$ROOT/requirements.txt" "$INSTALL_DIR/requirements.txt"
+    install -Dm644 "$ROOT/requirements-xpu.txt" "$INSTALL_DIR/requirements-xpu.txt"
+    install -Dm644 "$ROOT/requirements-qwen.txt" "$INSTALL_DIR/requirements-qwen.txt"
+  fi
+  log "Installato binario: $INSTALLED_BIN (symlink: $BIN_SYMLINK)"
 }
 
 install_desktop_integration() {
@@ -352,10 +355,11 @@ install_desktop_integration() {
 [Desktop Entry]
 Type=Application
 Name=UltraTranscribr
-Comment=Trascrizione audio accelerata Intel SYCL/XPU
-Exec=$VENV/bin/python $ROOT/main.py
-Path=$ROOT
+Comment=Trascrizione audio nativa Rust accelerata Intel SYCL/XPU
+Exec=$INSTALLED_BIN
+Path=$INSTALL_DIR
 Icon=ultratranscribr
+StartupWMClass=com.ultratranscribr.app
 Terminal=false
 Categories=AudioVideo;Audio;Utility;
 StartupNotify=true
@@ -374,45 +378,42 @@ EOF
   fi
 }
 
-run_environment_check() {
-  cd "$ROOT"
-  # PyTorch XPU must resolve its wheel-provided Intel runtime. The environment
-  # checker launches whisper-server separately with the isolated oneAPI env.
-  env -u LD_LIBRARY_PATH \
-    ONEAPI_DEVICE_SELECTOR="level_zero:0" \
-    "$VENV/bin/python" -m core.environment_check \
-    || die "Self-check finale fallito. Consulta il report sopra."
-}
-
 main() {
-  echo "=== UltraTranscribr / Intel SYCL + PyTorch XPU ==="
+  echo "=== UltraTranscribr (Rust) / Intel SYCL + PyTorch XPU ==="
 
-  local py
-  py="$(find_python)" || die "Python 3.12+ non trovato"
-  [[ -f "$ONEAPI/setvars.sh" ]] || die "Intel oneAPI non trovato in $ONEAPI"
-  command -v git >/dev/null || die "git non trovato"
-  command -v cmake >/dev/null || die "cmake non trovato"
   command -v ffmpeg >/dev/null || die "ffmpeg non trovato"
+  command -v ffprobe >/dev/null || die "ffprobe non trovato"
   command -v sha256sum >/dev/null || die "sha256sum non trovato"
-  command -v ldd >/dev/null || die "ldd non trovato"
 
-  if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -V >/dev/null 2>&1; then
-    log "Creo ambiente virtuale Python."
-    rm -rf "$VENV"
-    "$py" -m venv "$VENV"
+  if [[ "$RUST_ONLY" != "1" ]]; then
+    local py
+    py="$(find_python)" || die "Python 3.12+ non trovato"
+    [[ -f "$ONEAPI/setvars.sh" ]] || die "Intel oneAPI non trovato in $ONEAPI"
+    command -v git >/dev/null || die "git non trovato"
+    command -v cmake >/dev/null || die "cmake non trovato"
+    command -v ldd >/dev/null || die "ldd non trovato"
   fi
 
-  install_python_dependencies
-  install_qwen_dependencies
-  remove_legacy_parakeet_runtime
-  build_whisper_stack
-  ensure_default_models
+  build_and_install_rust
+
+  if [[ "$RUST_ONLY" != "1" ]]; then
+    if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -V >/dev/null 2>&1; then
+      log "Creo ambiente virtuale Python per worker XPU (Qwen/Community-1/Demucs) e whisper-server."
+      rm -rf "$VENV"
+      "$py" -m venv "$VENV"
+    fi
+
+    install_python_dependencies
+    remove_legacy_parakeet_runtime
+    build_whisper_stack
+    run_app_command --prepare-models || die "Download dei modelli Whisper fallito"
+    run_app_command --check || die "Self-check finale fallito. Consulta il report sopra."
+  fi
+
   install_desktop_integration
-  chmod +x "$ROOT/install.sh"
-  run_environment_check
 
   echo "Installazione completata."
-  echo "Avvio: $VENV/bin/python $ROOT/main.py"
+  echo "Avvio: $INSTALLED_BIN"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

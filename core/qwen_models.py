@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 
-from config.constants import AppMeta
+from config.constants import MEETING_MODELS_DIR
 
 
 class QwenPipelineCancelled(RuntimeError):
@@ -19,7 +19,7 @@ class QwenPipelineCancelled(RuntimeError):
 class QwenModelManager:
     def __init__(self, root: Path | None = None, *, manifest_path: Path | None = None):
         # Historic directory name, kept so already downloaded models stay valid.
-        self.root = root or AppMeta.CACHE_DIR / "models" / "english"
+        self.root = root or MEETING_MODELS_DIR
         manifest_path = (
             manifest_path
             or Path(__file__).resolve().parents[1] / "config" / "qwen-models.json"

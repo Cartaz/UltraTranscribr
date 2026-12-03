@@ -1,25 +1,24 @@
 # System-wide Dictation
 
-UltraTranscribr 5.5 adds a dedicated low-latency Dictation workflow for Linux desktops. It is intentionally separate from normal Live transcription: Live keeps its longer, loss-resistant segmentation while Dictation uses a rolling microphone window tuned for interactive text entry.
+UltraTranscribr has a dedicated low-latency Dictation workflow for Linux desktops. It is intentionally separate from normal Live transcription: Live keeps its longer, loss-resistant segmentation while Dictation uses a rolling microphone window tuned for interactive text entry.
 
 ## Runtime architecture
 
 The canonical flow is:
 
 ```text
-XDG GlobalShortcuts
-  -> DictationActivationService
-  -> DictationService
-  -> AudioCaptureThread (microphone, 16 kHz)
-  -> DictationTranscriberThread
-  -> PrioritizedWhisperBackend (INTERACTIVE)
-  -> StablePrefixCommitter
-  -> native Dictation integration
-  -> temporary clipboard + XDG RemoteDesktop Shift+Insert
+XDG GlobalShortcuts (ut-infra/portal_dictation.rs, PortalHub)
+  -> DictationActivation (ut-core, push-to-talk / toggle)
+  -> AppController::start_dictation (ut-infra/controller/dictation.rs)
+  -> microphone capture, 16 kHz
+  -> rolling window + WhisperBackend (INTERACTIVE priority)
+  -> StablePrefixCommitter (ut-core/dictation_stability.rs)
+  -> TextInjector (ut-infra/portal_dictation.rs)
+  -> Klipper clipboard + XDG RemoteDesktop Shift+Insert
   -> currently focused field
 ```
 
-Python owns activation state, capture, inference, stability, settings and lifecycle. Native Qt adapters own only XDG Portal integration, clipboard handling and the transient overlay. No arbitrary keyboard or filesystem operation is exposed to the QML layer.
+`ut-infra` owns activation, capture, inference, stability and text insertion; `ut-ui` only shows the overlay and forwards events.
 
 ## Activation modes
 
@@ -32,7 +31,7 @@ UltraTranscribr proposes `Meta+H` (`LOGO+h`) as the preferred trigger. The actua
 
 In `push_to_talk` the final text is always inserted once, after the shortcut is released: while its keys are held, a synthetic `Shift+Insert` reaches the target with Meta still applied and pastes nothing. `live` applies to `toggle`.
 
-- `live` (default): words are inserted only after the stable-prefix algorithm has observed them consistently across consecutive Whisper hypotheses. The revisable tail remains internal preview state and is not injected yet; the transient overlay intentionally shows status only.
+- `live` (default): words are inserted only after the stable-prefix algorithm has observed them consistently across consecutive Whisper hypotheses. The revisable tail is shown in the transient overlay as a preview and is not injected yet.
 - `final`: no text is inserted during speech; the final committed transcript is pasted once Dictation drains. This is the safer mode for applications where progressive insertion is undesirable.
 
 ## Low-latency profile
@@ -59,42 +58,26 @@ All Whisper requests are scheduled by one backend owner:
 
 An active inference is never preempted. Waiting work ages upward after 30 seconds per priority level, preventing file work from starving indefinitely under sustained interactive traffic. Multiple `whisper-server` instances, when explicitly enabled, are resources of the same scheduler rather than independent policy islands.
 
-Because the legacy HTTP backend can cancel an active request only by terminating the shared server, File Stop becomes non-destructive while Dictation is active: the File stop flag is set, an already-active HTTP request is allowed to return, and no following File chunk is submitted. Full application shutdown still terminates the backend deterministically after Dictation has been closed.
+A request is cancelled by dropping its HTTP connection: stopping a File or Live job never terminates the shared server while another workflow uses it. Dictation holds its own lease on the server, so closing the other workflows does not stop it, and settings that would restart the server wait for Dictation to finish.
 
 ## Clipboard safety
 
-On KDE Wayland, KWin ignores clipboard changes from a client without keyboard focus, so the text goes on the clipboard through Klipper (`org.kde.klipper.setClipboardContents`), which owns it through the data-control protocol. The dictated text then stays on the clipboard: the previous entry remains one step back in Klipper's history, since Klipper exposes only plain text and a late paste must never insert the old clipboard. The steps below describe the Qt clipboard path used elsewhere (X11).
+On KDE Wayland, KWin ignores clipboard changes from a client without keyboard focus, so the text goes on the clipboard through Klipper (`org.kde.klipper.setClipboardContents`), which owns it through the data-control protocol. The dictated text then stays on the clipboard: the previous entry remains one step back in Klipper's history, since Klipper exposes only plain text and a late paste must never insert the old clipboard.
 
-System text insertion is a serialized transaction:
-
-1. clone all current clipboard MIME formats;
-2. put the dictation fragment on the clipboard with an UltraTranscribr transaction marker;
-3. ask RemoteDesktop to inject `Shift+Insert`;
-4. wait briefly for the target application to request the clipboard;
-5. restore the original clipboard only if the marker is still present.
-
-If the user copies something else before restoration, UltraTranscribr leaves the new clipboard untouched.
+Each insertion is serialized: clipboard, short settle time, `Shift+Insert` through RemoteDesktop. If the paste fails or the permission is denied, the whole text of the session is left on the clipboard and the overlay says so: nothing dictated is lost.
 
 ## Overlay
 
-The Dictation overlay is a small non-focusable local QML window (`ui/qml/DictationOverlay.qml`) using the project dark-neumorphic palette; `ui/native/dictation_overlay.py` only controls its visibility and placement and exposes no application operations. The animated bars are a status animation, not an audio waveform.
+The overlay is a small `wlr-layer-shell` surface (`crates/ut-ui/src/dictation_overlay.rs`) that never takes keyboard focus. It shows the status, the text still being revised and any error.
 
 ## Diagnostics
 
-Run the read-only desktop doctor from the project root:
-
 ```bash
-.venv/bin/python tools/dictation_doctor.py
-.venv/bin/python tools/dictation_doctor.py --json
+ultratranscribr --check              # session type and portal interfaces, read-only
+ultratranscribr --dictation-report   # latency summary of the recorded sessions
 ```
 
-It checks Wayland/KDE session hints, D-Bus, XDG Desktop Portal, KDE portal backend and the required GlobalShortcuts/RemoteDesktop interfaces. It does not grant permissions or modify the system.
-
-Runtime metrics are appended as JSONL under the UltraTranscribr XDG data directory and can be summarized with:
-
-```bash
-.venv/bin/python tools/dictation_validation_report.py ~/.local/share/ultratranscribr/dictation-metrics.jsonl
-```
+Runtime metrics are appended as JSONL to `~/.local/share/ultratranscribr/dictation-metrics.jsonl`.
 
 See `docs/DICTATION_VALIDATION.md` for the final real-desktop campaign.
 
@@ -102,7 +85,6 @@ See `docs/DICTATION_VALIDATION.md` for the final real-desktop campaign.
 
 The code can be unit-tested and statically validated without a desktop, but these points require a real CachyOS/KDE Wayland session and remain intentionally unclaimed until tested there:
 
-- QtDBus marshalling of portal request/shortcut structures against the installed KDE portal version;
 - permission prompts and session recovery;
 - actual focused-field paste in Firefox/Chromium, LibreOffice, Konsole and IDEs;
 - focus changes while speaking;

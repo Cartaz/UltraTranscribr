@@ -7,10 +7,10 @@ The interactive shell reference is **fish**. Commands below can be pasted direct
 ## 1. Environment
 
 ```fish
-.venv/bin/python tools/dictation_doctor.py
+ultratranscribr --check
 ```
 
-Do not continue past a `FAIL`. A `WARN` is acceptable only when the warning is understood and unrelated to the capability under test.
+Do not continue past an `ERRORE`. An `AVVISO` is acceptable only when the warning is understood and unrelated to the capability under test.
 
 ## 2. Permission and lifecycle checks
 
@@ -25,7 +25,7 @@ Do not continue past a `FAIL`. A `WARN` is acceptable only when the warning is u
 
 Test both insertion modes (`live`, `final`) and both activation modes (`push_to_talk`, `toggle`) in each target:
 
-| Target | Plain text | punctuation | accented/Unicode text | existing clipboard restored | focus preserved |
+| Target | Plain text | punctuation | accented/Unicode text | previous clipboard in Klipper history | focus preserved |
 | --- | --- | --- | --- | --- | --- |
 | Firefox text field | [ ] | [ ] | [ ] | [ ] | [ ] |
 | Chromium/Chrome text field | [ ] | [ ] | [ ] | [ ] | [ ] |
@@ -38,7 +38,7 @@ For every target also test an empty field, insertion in the middle of existing t
 ## 4. Focus and clipboard adversarial cases
 
 - Start Dictation in application A, then move focus to application B before the first stable commit. Record which field receives the text; this defines actual compositor behavior.
-- Copy unrelated content immediately after a Dictation paste and verify UltraTranscribr does not overwrite that newer clipboard content.
+- Copy unrelated content immediately after a Dictation paste and verify it stays on the clipboard until the next paste.
 - Cancel/release before backend startup completes.
 - Reactivate during finalization.
 - Deny RemoteDesktop permission once, then retry.
@@ -56,7 +56,7 @@ For every target also test an empty field, insertion in the middle of existing t
 Perform at least 20 short Dictation sessions with the selected production model. Then run:
 
 ```fish
-.venv/bin/python tools/dictation_validation_report.py ~/.local/share/ultratranscribr/dictation-metrics.jsonl
+ultratranscribr --dictation-report
 ```
 
 Record median, p95 and maximum for:
@@ -75,7 +75,7 @@ Phase 11 real-desktop validation can be marked complete only when:
 
 - all target applications accept text reliably;
 - no focus theft is observed from the overlay/app window;
-- clipboard preservation is confirmed;
+- the previous clipboard entry is always reachable in Klipper;
 - portal denial/recovery is understandable and recoverable;
 - shared Live/File work does not corrupt Dictation state;
 - shutdown leaves no owned child process;

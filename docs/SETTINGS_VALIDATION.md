@@ -21,7 +21,7 @@ Il salvataggio della geometria e le modifiche esplicite sono serializzati. I val
 | `server_port` | Intero 1–65535, compatibile con le istanze | Porta reale al caricamento successivo di Whisper |
 | `backend_instances` | Intero 1–4 | Numero di istanze del pool Whisper, con porte consecutive |
 | `preload_model` | Interruttore globale | All'apertura: precarica il modello selezionato se già installato |
-| `channels` | Mono/stereo | Configurazione della cattura, con conversione al formato del riconoscitore |
+| `channels` | Non più editabile | Campo di compatibilità: la cattura è sempre convertita in mono |
 | `chunk_ms` | Intero 100–10000 | Dimensione dei blocchi della cattura audio |
 | `buffer_warn_threshold` | Intero positivo | Soglia del buffer delle nuove sessioni |
 | `sink_name` | Dispositivo forzato o vuoto | Risoluzione della sorgente fisica e relativo stato; una selezione esplicita del lavoro ha precedenza |
@@ -45,6 +45,6 @@ I cinque campi fissi sono in sola lettura e valori diversi vengono rifiutati dal
 
 ## Verifiche
 
-La suite comprende modifica con la tastiera, scelte e interruttori reali QML, salvataggio e rilettura, reset delle sei sezioni, valori non validi, salvataggi falliti e simultanei, coda, dettatura, dispositivi forzati e conservazione su file temporanei. Tutti i test usano percorsi isolati per proteggere impostazioni e cronologia personali.
+I test automatici coprono valori non validi, salvataggio e rilettura, campi corrotti ripristinati singolarmente, configurazione del pool Whisper e conservazione su file temporanei. Tutti i test usano percorsi isolati per proteggere impostazioni e cronologia personali.
 
 Le prove con GPU verificano la lingua nelle richieste effettive di Whisper, gli argomenti del suo processo e la provenienza del lavoro Qwen, con audio italiano già disponibile. Queste prove non misurano l'accuratezza su un nuovo corpus e non sostituiscono il collaudo di ogni periferica fisica o dei permessi interattivi del desktop.

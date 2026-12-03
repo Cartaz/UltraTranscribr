@@ -1,0 +1,34 @@
+[package]
+name = "ut-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# `--capture-ui`: renders every page with isolated sample data, for visual checks.
+capture = ["dep:tempfile"]
+
+[[bin]]
+name = "ultratranscribr"
+path = "src/main.rs"
+
+[dependencies]
+cosmic-text.workspace = true
+iced.workspace = true
+serde_json.workspace = true
+smithay-client-toolkit.workspace = true
+suite-dbus.workspace = true
+suite-platform.workspace = true
+suite-ui.workspace = true
+tempfile = { workspace = true, optional = true }
+tiny-skia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ut-core = { path = "../ut-core" }
+ut-infra = { path = "../ut-infra" }
+uuid.workspace = true
+wayland-client.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

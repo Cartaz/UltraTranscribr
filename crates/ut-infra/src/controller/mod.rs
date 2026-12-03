@@ -1,0 +1,457 @@
+//! Application controller: owns every long-running activity and their mutual exclusion.
+
+mod archive;
+mod dictation;
+mod file;
+mod live;
+mod meeting;
+mod meeting_batch;
+mod models;
+#[cfg(test)]
+mod test_support;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use suite_platform::LogBuffer;
+use tokio::sync::OwnedMutexGuard;
+use tokio_util::sync::CancellationToken;
+use ut_core::settings::Settings;
+
+use crate::audio::{
+    AudioInventory, cleanup_stale_routes, query_audio_inventory, run_audio_diagnostics,
+};
+use crate::gpu_guard::IntelArcGpuGuard;
+use crate::history_store::TranscriptHistoryStore;
+use crate::meeting_store::MeetingStore;
+use crate::paths::AppPaths;
+use crate::player::NativeAudioPlayer;
+use crate::settings_store::{DictationMetricsStore, DictationPortalStateStore, SettingsStore};
+use crate::whisper::{LaunchRequest, WhisperBackend, WhisperUser};
+use crate::whisper_models::WhisperModelManager;
+
+pub use dictation::{DictationEvent, DictationEvents};
+pub use file::{FileJob, FileRequest, FileSnapshot};
+pub use live::LiveSessionSnapshot;
+pub use meeting::{MeetingRuntimeSnapshot, MeetingSourceSpec, validate_speakers};
+pub use meeting_batch::{MeetingBatchEntry, MeetingBatchJob};
+pub use models::ModelOperation;
+
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct AppController {
+    pub paths: AppPaths,
+    pub project_root: PathBuf,
+    pub settings_store: SettingsStore,
+    pub portal_state_store: DictationPortalStateStore,
+    pub metrics_store: DictationMetricsStore,
+    pub history: Arc<TranscriptHistoryStore>,
+    pub meetings: Arc<MeetingStore>,
+    pub whisper_models: Arc<WhisperModelManager>,
+    pub whisper: Arc<WhisperBackend>,
+    pub gpu_guard: IntelArcGpuGuard,
+    pub player: Arc<NativeAudioPlayer>,
+    pub log_buffer: LogBuffer,
+
+    settings: Mutex<Settings>,
+    backend_status: Mutex<String>,
+    /// Held while whisper-server starts.
+    backend_start: tokio::sync::Mutex<()>,
+    /// Held while the model is loaded at startup, which any meeting interrupts.
+    preload: tokio::sync::Mutex<()>,
+    preload_cancel: CancellationToken,
+    notifications: Mutex<VecDeque<String>>,
+    shutting_down: AtomicBool,
+    live: Mutex<Vec<Arc<live::LiveSession>>>,
+    file: Mutex<file::FileState>,
+    meeting: Mutex<meeting::MeetingState>,
+    meeting_batch: Mutex<Vec<MeetingBatchJob>>,
+    models: Mutex<models::ModelsState>,
+    dictation: Mutex<Option<dictation::DictationHandle>>,
+}
+
+impl AppController {
+    pub fn new(paths: AppPaths, project_root: PathBuf) -> Arc<Self> {
+        let settings = SettingsStore::new(paths.settings_path.clone()).load();
+        let whisper = WhisperBackend::new(
+            project_root.clone(),
+            paths.cache_dir.join("logs"),
+            settings.clone(),
+        );
+        Self::with_backend(paths, project_root, whisper)
+    }
+
+    /// Builds the controller around an explicit backend (integration tests use a fake server).
+    pub fn with_backend(
+        paths: AppPaths,
+        project_root: PathBuf,
+        whisper: WhisperBackend,
+    ) -> Arc<Self> {
+        let _ = paths.ensure_dirs();
+        let settings_store = SettingsStore::new(paths.settings_path.clone());
+        let settings = settings_store.load();
+        let history = Arc::new(TranscriptHistoryStore::new(paths.transcripts_dir.clone()));
+        let meetings = Arc::new(MeetingStore::new(
+            Arc::clone(&history),
+            paths.meetings_dir.clone(),
+            paths.recordings_dir.clone(),
+        ));
+        let qwen =
+            crate::xpu_worker::inspect_qwen_models_status(&project_root, &paths.english_models_dir);
+        let log_buffer = LogBuffer::new(400);
+        log_buffer.info(format!(
+            "Avvio UltraTranscribr {} (SYCL) — model={}, lang={}, source={}",
+            ut_core::constants::AppMeta::VERSION,
+            settings.model_size,
+            settings.language,
+            settings.audio_source
+        ));
+
+        let controller = Arc::new(Self {
+            settings_store,
+            portal_state_store: DictationPortalStateStore::new(
+                paths.dictation_portal_state_path.clone(),
+            ),
+            metrics_store: DictationMetricsStore::new(paths.dictation_metrics_path.clone()),
+            whisper_models: Arc::new(WhisperModelManager::new(paths.models_dir.clone())),
+            whisper: Arc::new(whisper),
+            gpu_guard: IntelArcGpuGuard::new(),
+            player: Arc::new(NativeAudioPlayer::new()),
+            settings: Mutex::new(settings),
+            backend_status: Mutex::new(String::new()),
+            backend_start: tokio::sync::Mutex::new(()),
+            preload: tokio::sync::Mutex::new(()),
+            preload_cancel: CancellationToken::new(),
+            notifications: Mutex::new(VecDeque::new()),
+            shutting_down: AtomicBool::new(false),
+            live: Mutex::new(Vec::new()),
+            file: Mutex::new(file::FileState::default()),
+            meeting: Mutex::new(meeting::MeetingState::default()),
+            meeting_batch: Mutex::new(Vec::new()),
+            models: Mutex::new(models::ModelsState::new(qwen)),
+            dictation: Mutex::new(None),
+            history,
+            meetings,
+            log_buffer,
+            paths,
+            project_root,
+        });
+        controller.startup_hygiene();
+        controller
+    }
+
+    /// Cleanup that must not delay the first window. The caller holds the single-instance lock.
+    fn startup_hygiene(self: &Arc<Self>) {
+        let _ = self
+            .history
+            .migrate_legacy_session_names(&self.paths.data_dir.join("session-names.json"));
+        let cleaned = cleanup_stale_routes(&self.paths.audio_routes_path);
+        if cleaned > 0 {
+            self.log_buffer
+                .info(format!("Ripuliti {cleaned} sink virtuali obsoleti"));
+        }
+        let controller = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("ut-startup-recovery".to_string())
+            .spawn(move || {
+                controller.recover_orphaned_recordings();
+                controller.prune_archives();
+            });
+        if let Err(e) = spawned {
+            tracing::error!("Recupero all'avvio non eseguito: {e}");
+        }
+    }
+
+    // ---- Settings ----
+
+    pub fn settings(&self) -> Settings {
+        locked(&self.settings).clone()
+    }
+
+    pub fn save_settings(&self, new_settings: Settings) -> Result<Settings, String> {
+        let mut candidate = new_settings.validate().map_err(|e| e.0)?;
+        let old = self.settings();
+        let backend_changed = old.backend_restart_required(&candidate);
+        if backend_changed {
+            if self.active_live_count() > 0 || self.is_file_busy() || self.is_dictating() {
+                return Err(
+                    "Ferma le trascrizioni attive prima di modificare il backend.".to_string(),
+                );
+            }
+            // A server still loading would come up with the old settings.
+            if !self.whisper.stop_unused()? {
+                return Err(
+                    "Attendi il caricamento del modello prima di modificare il backend."
+                        .to_string(),
+                );
+            }
+            self.whisper.reconfigure(candidate.clone())?;
+        }
+        {
+            let mut current = locked(&self.settings);
+            // Geometry is saved on its own as the window moves, also while the engine was
+            // stopping: never roll it back from a stale draft.
+            candidate.window_x = current.window_x;
+            candidate.window_y = current.window_y;
+            candidate.window_width = current.window_width;
+            candidate.window_height = current.window_height;
+            if let Err(e) = self.settings_store.save(&candidate) {
+                if backend_changed {
+                    let _ = self.whisper.reconfigure(old);
+                }
+                return Err(e);
+            }
+            *current = candidate.clone();
+        }
+        if old.history_retention_days != candidate.history_retention_days
+            || old.meeting_audio_retention_days != candidate.meeting_audio_retention_days
+        {
+            self.prune_archives();
+        }
+        self.info("Impostazioni salvate");
+        Ok(candidate)
+    }
+
+    pub fn save_window_size(&self, width: u32, height: u32) {
+        let mut settings = locked(&self.settings);
+        if settings.window_width == width && settings.window_height == height {
+            return;
+        }
+        settings.window_width = width;
+        settings.window_height = height;
+        if let Err(e) = self.settings_store.save(&settings) {
+            tracing::warn!("Salvataggio dimensione finestra fallito: {e}");
+        }
+    }
+
+    // ---- Activity ----
+
+    pub fn is_busy(&self) -> bool {
+        self.active_live_count() > 0
+            || self.is_file_busy()
+            || self.is_meeting_busy()
+            || self.is_batch_busy()
+            || self.is_dictating()
+            || self.is_model_busy()
+    }
+
+    /// Short description of what closing the application would interrupt.
+    pub fn busy_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        match self.active_live_count() {
+            0 => {}
+            1 => parts.push("una sessione Live".to_string()),
+            n => parts.push(format!("{n} sessioni Live")),
+        }
+        if self.is_file_busy() {
+            parts.push("la coda File".to_string());
+        }
+        if self.is_meeting_busy() || self.is_batch_busy() {
+            parts.push("una riunione".to_string());
+        }
+        if self.is_dictating() {
+            parts.push("la dettatura".to_string());
+        }
+        if self.is_model_busy() {
+            parts.push("il download di un modello".to_string());
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn backend_status_label(&self) -> String {
+        let detail = locked(&self.backend_status).clone();
+        if !detail.is_empty() {
+            detail
+        } else if self.is_meeting_engine_running() {
+            "XPU attivo".to_string()
+        } else if self.whisper.is_running() {
+            "SYCL attivo".to_string()
+        } else {
+            "Standby".to_string()
+        }
+    }
+
+    fn set_backend_status(&self, status: &str) {
+        *locked(&self.backend_status) = status.to_string();
+    }
+
+    // ---- Notifications & log ----
+
+    /// Errors raised by background work, drained by the UI.
+    pub fn take_notifications(&self) -> Vec<String> {
+        locked(&self.notifications).drain(..).collect()
+    }
+
+    fn notify_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.error(&message);
+        let mut queue = locked(&self.notifications);
+        if queue.len() >= 16 {
+            queue.pop_front();
+        }
+        queue.push_back(message);
+    }
+
+    pub fn info(&self, message: &str) {
+        self.log_buffer.info(message);
+        tracing::info!("{message}");
+    }
+
+    pub fn error(&self, message: &str) {
+        self.log_buffer.error(message);
+        tracing::error!("{message}");
+    }
+
+    // ---- Audio ----
+
+    pub fn query_audio_inventory(&self) -> AudioInventory {
+        query_audio_inventory().unwrap_or_default()
+    }
+
+    pub fn run_diagnostics(&self) -> String {
+        run_audio_diagnostics()
+    }
+
+    // ---- Whisper backend ----
+
+    /// Makes `whisper-server` available for a caller and returns its usage lease.
+    ///
+    /// `preserve_running_mode` accepts a server already up with another VAD mode: dictation must
+    /// not restart it under a Live session.
+    pub(crate) async fn ensure_backend(
+        &self,
+        cfg: &Settings,
+        vad: bool,
+        preserve_running_mode: bool,
+        warm_up: bool,
+        cancel: &CancellationToken,
+    ) -> Result<WhisperUser, String> {
+        let user = self.whisper.acquire_user();
+        if self.whisper.is_external() || (preserve_running_mode && self.whisper.is_running()) {
+            return Ok(user);
+        }
+        let result = self
+            .prepare_backend(cfg, vad, preserve_running_mode, warm_up, cancel)
+            .await;
+        self.set_backend_status("");
+        result.map(|()| user)
+    }
+
+    async fn prepare_backend(
+        &self,
+        cfg: &Settings,
+        vad: bool,
+        preserve_running_mode: bool,
+        warm_up: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let vad_model_path = if vad {
+            self.set_backend_status("Preparazione VAD");
+            Some(self.whisper_models.ensure_vad_model(cancel.clone()).await?)
+        } else {
+            None
+        };
+        let model_path = match self.whisper_models.cached_model_path(&cfg.model_size) {
+            Some(path) => path,
+            None => {
+                self.set_backend_status("Download modello");
+                self.download_whisper_model(&cfg.model_size, cancel.clone())
+                    .await?
+            }
+        };
+        self.set_backend_status("Avvio motore");
+        // Who finds another caller loading the model waits for it: the GPU is ours already.
+        let _starting = tokio::select! {
+            guard = self.backend_start.lock() => guard,
+            () = cancel.cancelled() => return Err("Avvio whisper-server annullato".to_string()),
+        };
+        if self.is_shutting_down() {
+            return Err("Chiusura in corso.".to_string());
+        }
+        let _gpu = self.gpu_guard.acquire_for_whisper().await.map_err(|e| {
+            format!("Attendi la fine della riunione prima di caricare Whisper: {e}")
+        })?;
+        let started = Instant::now();
+        self.whisper
+            .ensure_running(
+                LaunchRequest {
+                    model_path,
+                    vad_model_path,
+                    preserve_running_mode,
+                    warm_up,
+                },
+                cancel.clone(),
+            )
+            .await?;
+        self.info(&format!(
+            "Motore Whisper pronto in {:.1} s",
+            started.elapsed().as_secs_f64()
+        ));
+        Ok(())
+    }
+
+    /// Loads the configured model at startup when `preload_model` asks for it. Never downloads.
+    pub async fn preload_backend(self: Arc<Self>) {
+        let cfg = self.settings();
+        if !cfg.preload_model
+            || self
+                .whisper_models
+                .cached_model_path(&cfg.model_size)
+                .is_none()
+        {
+            return;
+        }
+        let _loading = self.preload.lock().await;
+        if let Err(e) = self
+            .ensure_backend(&cfg, cfg.vad_filter, true, true, &self.preload_cancel)
+            .await
+            && !self.preload_cancel.is_cancelled()
+        {
+            self.error(&format!("Precaricamento del modello fallito: {e}"));
+        }
+    }
+
+    /// Takes the GPU for the XPU workers. The preload gives way: the server it starts would be
+    /// stopped at once.
+    async fn acquire_engine(&self) -> Result<OwnedMutexGuard<()>, String> {
+        self.preload_cancel.cancel();
+        let _preload_ended = self.preload.lock().await;
+        crate::xpu_worker::acquire_engine(&self.whisper, &self.gpu_guard)
+    }
+
+    // ---- Shutdown ----
+
+    /// Orderly stop: finalizes every recording and reaps every process before returning.
+    pub fn shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.info("Arresto ordinato UltraTranscribr");
+        self.cancel_model_operations();
+        self.preload_cancel.cancel();
+        self.abort_dictation();
+        self.close_meeting_batch();
+        self.cancel_file_batch();
+        self.close_all_live();
+        self.shutdown_meeting();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (self.active_live_count() > 0 || self.is_file_busy() || self.is_meeting_busy())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.player.stop_worker();
+        if let Err(e) = self.whisper.stop() {
+            self.error(&e);
+        }
+    }
+}
