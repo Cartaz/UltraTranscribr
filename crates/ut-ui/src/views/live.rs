@@ -213,23 +213,27 @@ fn view_session<'a>(state: &'a AppState, sess: &'a LiveSessionSnapshot) -> Eleme
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let mut body = column![header].spacing(10).width(Length::Fill);
+    // The line keeps its place when nothing is pending: the buttons below must not move.
+    let waiting = sess.pending_audio_s > 0.05;
+    let pending = if waiting {
+        format!("{:.1} s di audio in attesa", sess.pending_audio_s)
+    } else {
+        " ".to_string()
+    };
+    let mut line = row![if sess.buffer_level >= 100 {
+        accent_help(pending)
+    } else {
+        help_text(pending)
+    }]
+    .spacing(12);
+    if waiting && sess.spooled_chunks > 0 {
+        line = line.push(help_text("Conservato anche su disco"));
+    }
+    let mut status = column![line].spacing(10);
     if !sess.error.is_empty() {
-        body = body.push(accent_help(sess.error.clone()));
+        status = status.push(accent_help(sess.error.clone()));
     }
-    if sess.pending_audio_s > 0.05 {
-        let pending = format!("{:.1} s di audio in attesa", sess.pending_audio_s);
-        let mut line = row![if sess.buffer_level >= 100 {
-            accent_help(pending)
-        } else {
-            help_text(pending)
-        }]
-        .spacing(12);
-        if sess.spooled_chunks > 0 {
-            line = line.push(help_text("Conservato anche su disco"));
-        }
-        body = body.push(line);
-    }
+    let body = column![header, status].spacing(10).width(Length::Fill);
 
     let transcript = neu_inset(
         scrollable(

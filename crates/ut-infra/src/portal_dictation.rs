@@ -1,6 +1,6 @@
 //! Wayland dictation over XDG portals: global shortcut, keyboard permission and text insertion.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -497,7 +497,7 @@ enum InjectorCommand {
     Insert(String),
 }
 
-/// Inserts dictated text into the focused application, one fragment at a time and never while the
+/// Inserts dictated text into the focused application, one paste at a time and never while the
 /// user still holds the shortcut keys.
 #[derive(Clone)]
 pub struct TextInjector {
@@ -517,7 +517,8 @@ impl TextInjector {
             target: hub,
             inbox,
             events,
-            queue: VecDeque::new(),
+            queue: String::new(),
+            failed: String::new(),
             held_until: None,
             prepare: false,
         };
@@ -571,7 +572,10 @@ struct InjectorWorker<T> {
     target: T,
     inbox: mpsc::UnboundedReceiver<InjectorCommand>,
     events: mpsc::UnboundedSender<InjectorEvent>,
-    queue: VecDeque<String>,
+    /// Text not pasted yet.
+    queue: String,
+    /// Text of the session left in the clipboard because it could not be pasted.
+    failed: String,
     held_until: Option<Instant>,
     prepare: bool,
 }
@@ -587,13 +591,14 @@ impl<T: PasteTarget> InjectorWorker<T> {
             if !self.wait_released().await {
                 return;
             }
-            let Some(text) = self.queue.pop_front() else {
+            if self.queue.is_empty() {
                 match self.inbox.recv().await {
                     Some(command) => self.apply(command),
                     None => return,
                 }
                 continue;
-            };
+            }
+            let text = std::mem::take(&mut self.queue);
             self.insert(text).await;
         }
     }
@@ -602,6 +607,7 @@ impl<T: PasteTarget> InjectorWorker<T> {
         match command {
             InjectorCommand::BeginSession => {
                 self.prepare = true;
+                self.failed.clear();
             }
             InjectorCommand::Held(true) => self.held_until = Some(Instant::now() + MAX_HOLD),
             // The modifiers need a moment to be released, or the target sees Meta+Shift+Insert.
@@ -610,7 +616,7 @@ impl<T: PasteTarget> InjectorWorker<T> {
                     Instant::now() + Duration::from_millis(DictationDefaults::RELEASE_SETTLE_MS),
                 );
             }
-            InjectorCommand::Insert(text) => self.queue.push_back(text),
+            InjectorCommand::Insert(text) => self.queue.push_str(&text),
         }
     }
 
@@ -648,13 +654,18 @@ impl<T: PasteTarget> InjectorWorker<T> {
         match result {
             Ok(true) => {
                 let _ = self.events.send(InjectorEvent::Inserted(text));
+                tokio::time::sleep(Duration::from_millis(DictationDefaults::PASTE_SETTLE_MS)).await;
             }
             Ok(false) => {}
             Err(e) => {
                 self.target.reset().await;
+                while let Ok(command) = self.inbox.try_recv() {
+                    self.apply(command);
+                }
                 // Nothing dictated is lost: what could not be pasted stays in the clipboard.
-                let rest: String = std::iter::once(text).chain(self.queue.drain(..)).collect();
-                let hint = match self.target.set_clipboard(rest.trim_start()).await {
+                self.failed.push_str(&text);
+                self.failed.push_str(&std::mem::take(&mut self.queue));
+                let hint = match self.target.set_clipboard(self.failed.trim_start()).await {
                     Ok(()) => " Il testo è negli appunti.",
                     Err(_) => "",
                 };
@@ -691,6 +702,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
+    const READ_DELAY: Duration = Duration::from_millis(200);
+
     #[derive(Default)]
     struct Recorder {
         clipboard: StdMutex<String>,
@@ -708,10 +721,16 @@ mod tests {
         }
         async fn paste(&self) -> Result<(), String> {
             if self.fail {
+                tokio::time::sleep(READ_DELAY).await;
                 return Err("portal assente".to_string());
             }
-            let text = self.clipboard.lock().unwrap().clone();
-            self.pasted.lock().unwrap().push(text);
+            // An application reads the clipboard some time after the keys.
+            let target = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(READ_DELAY).await;
+                let text = target.clipboard.lock().unwrap().clone();
+                target.pasted.lock().unwrap().push(text);
+            });
             Ok(())
         }
         async fn reset(&self) {}
@@ -724,7 +743,8 @@ mod tests {
             target: Arc::clone(target),
             inbox,
             events,
-            queue: VecDeque::new(),
+            queue: String::new(),
+            failed: String::new(),
             held_until: None,
             prepare: false,
         };
@@ -742,13 +762,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(target.pasted.lock().unwrap().is_empty());
         injector.set_shortcut_held(false);
-        for expected in ["uno", " due"] {
-            assert_eq!(
-                events.recv().await,
-                Some(InjectorEvent::Inserted(expected.to_string()))
-            );
-        }
-        assert_eq!(*target.pasted.lock().unwrap(), ["uno", " due"]);
+        assert_eq!(
+            events.recv().await,
+            Some(InjectorEvent::Inserted("uno due".to_string()))
+        );
+        tokio::time::sleep(READ_DELAY * 2).await;
+        assert_eq!(*target.pasted.lock().unwrap(), ["uno due"]);
+    }
+
+    #[tokio::test]
+    async fn a_paste_is_read_before_the_next_one_replaces_it() {
+        let target = Arc::new(Recorder::default());
+        let (injector, mut events) = start(&target);
+        injector.insert("uno");
+        let inserted = events.recv().await;
+        assert_eq!(inserted, Some(InjectorEvent::Inserted("uno".to_string())));
+        injector.insert(" due");
+        injector.insert(" tre");
+        let inserted = events.recv().await;
+        assert_eq!(
+            inserted,
+            Some(InjectorEvent::Inserted(" due tre".to_string()))
+        );
+        tokio::time::sleep(READ_DELAY * 2).await;
+        assert_eq!(*target.pasted.lock().unwrap(), ["uno", " due tre"]);
     }
 
     #[tokio::test]
@@ -756,17 +793,14 @@ mod tests {
         let target = Arc::new(Recorder::default());
         let (injector, mut events) = start(&target);
         injector.set_shortcut_held(true);
-        injector.insert("vecchio");
+        injector.insert("vecchio ");
         injector.begin_session();
         injector.insert("nuovo");
         injector.set_shortcut_held(false);
-        for expected in ["vecchio", "nuovo"] {
-            assert_eq!(
-                events.recv().await,
-                Some(InjectorEvent::Inserted(expected.to_string()))
-            );
-        }
-        assert_eq!(*target.pasted.lock().unwrap(), ["vecchio", "nuovo"]);
+        assert_eq!(
+            events.recv().await,
+            Some(InjectorEvent::Inserted("vecchio nuovo".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -778,10 +812,22 @@ mod tests {
         let (injector, mut events) = start(&target);
         injector.insert("ciao");
         injector.insert(" mondo");
+        // One more fragment arrives while the paste is failing.
+        let failing =
+            Duration::from_millis(DictationDefaults::CLIPBOARD_SETTLE_MS) + READ_DELAY / 2;
+        tokio::time::sleep(failing).await;
+        injector.insert(" intero");
         let Some(InjectorEvent::Error(message)) = events.recv().await else {
             panic!("atteso un errore");
         };
         assert!(message.contains("appunti"));
-        assert_eq!(*target.clipboard.lock().unwrap(), "ciao mondo");
+        assert_eq!(*target.clipboard.lock().unwrap(), "ciao mondo intero");
+
+        injector.insert(" ancora");
+        events.recv().await;
+        assert_eq!(
+            *target.clipboard.lock().unwrap(),
+            "ciao mondo intero ancora"
+        );
     }
 }

@@ -64,7 +64,7 @@ A request is cancelled by dropping its HTTP connection: stopping a File or Live 
 
 On KDE Wayland, KWin ignores clipboard changes from a client without keyboard focus, so the text goes on the clipboard through Klipper (`org.kde.klipper.setClipboardContents`), which owns it through the data-control protocol. The dictated text then stays on the clipboard: the previous entry remains one step back in Klipper's history, since Klipper exposes only plain text and a late paste must never insert the old clipboard.
 
-Each insertion is serialized: clipboard, short settle time, `Shift+Insert` through RemoteDesktop. If the paste fails or the permission is denied, the whole text of the session is left on the clipboard and the overlay says so: nothing dictated is lost.
+Each insertion is serialized: clipboard, short settle time, `Shift+Insert` through RemoteDesktop, then time for the target to read the clipboard before it changes again; what arrives meanwhile is pasted in one go. A dictation started within 10 seconds of the previous one is separated from it by a space. If the paste fails or the permission is denied, the whole text of the session is left on the clipboard and the overlay says so: nothing dictated is lost.
 
 ## Overlay
 

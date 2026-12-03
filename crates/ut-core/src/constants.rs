@@ -54,6 +54,8 @@ impl DictationDefaults {
     pub const SCHEDULER_AGING_S: f64 = 30.0;
     pub const RELEASE_SETTLE_MS: u64 = 150;
     pub const CLIPBOARD_SETTLE_MS: u64 = 80;
+    /// Time left to the target to read the clipboard before its content changes again.
+    pub const PASTE_SETTLE_MS: u64 = 300;
     pub const PASTE_TIMEOUT_MS: u64 = 5_000;
     pub const KLIPPER_TIMEOUT_MS: u64 = 500;
     pub const PREFERRED_TRIGGER: &'static str = "LOGO+h";

@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libpulse_binding::def::BufferAttr;
 use libpulse_binding::sample::{Format, Spec};
@@ -18,6 +18,7 @@ use crate::media::probe_duration_s;
 
 const RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 2_400; // 50 ms
+const CLOSE_AFTER: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 struct Shared {
@@ -167,8 +168,8 @@ impl NativeAudioPlayer {
     }
 
     pub fn stop_worker(&self) {
-        self.shared.playing.store(false, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.playing.store(false, Ordering::SeqCst);
         if let Ok(mut worker) = self.worker.lock()
             && let Some(handle) = worker.take()
         {
@@ -263,25 +264,40 @@ fn playback_loop(shared: &Shared, path: &std::path::Path) -> Result<(), String> 
         minreq: u32::MAX,
         fragsize: u32::MAX,
     };
-    let simple = Simple::new(
-        None,
-        "UltraTranscribr",
-        Direction::Playback,
-        None,
-        "ReviewPlayback",
-        &spec,
-        None,
-        Some(&attr),
-    )
-    .map_err(|e| format!("Riproduzione non disponibile: {e}"))?;
+    let open = || {
+        Simple::new(
+            None,
+            "UltraTranscribr",
+            Direction::Playback,
+            None,
+            "ReviewPlayback",
+            &spec,
+            None,
+            Some(&attr),
+        )
+        .map_err(|e| format!("Riproduzione non disponibile: {e}"))
+    };
 
+    // Open only while playing: the desktop shows an open stream as audio being played.
+    let mut output: Option<Simple> = None;
+    let mut paused_at: Option<Instant> = None;
     let mut decoder: Option<Decoder> = None;
     let mut block = Vec::with_capacity(BLOCK_FRAMES * 4);
     while !shared.stop.load(Ordering::Relaxed) {
         if !shared.playing.load(Ordering::Relaxed) {
+            // What is already buffered plays out; draining could block on a stalled sink.
+            let since = *paused_at.get_or_insert_with(Instant::now);
+            if since.elapsed() > CLOSE_AFTER {
+                output = None;
+            }
             thread::sleep(Duration::from_millis(25));
             continue;
         }
+        paused_at = None;
+        let simple = match &mut output {
+            Some(open) => open,
+            closed => closed.insert(open()?),
+        };
         let restart = shared.restart.lock().ok().and_then(|mut r| r.take());
         if restart.is_some() || decoder.is_none() {
             let _ = simple.flush();
@@ -297,7 +313,11 @@ fn playback_loop(shared: &Shared, path: &std::path::Path) -> Result<(), String> 
         };
         if current.read(&mut block)? == 0 {
             let _ = simple.drain();
+            output = None;
             decoder = None;
+            if shared.restart.lock().is_ok_and(|r| r.is_some()) {
+                continue;
+            }
             shared.position_ms.store(
                 shared.duration_ms.load(Ordering::Relaxed),
                 Ordering::Relaxed,
