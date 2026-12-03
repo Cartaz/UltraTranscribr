@@ -407,7 +407,7 @@ impl ReviewState {
         let stale: Vec<usize> = self
             .editors
             .iter()
-            .filter(|(index, content)| content.text() != self.text_of(**index))
+            .filter(|(index, content)| content_text(content) != self.text_of(**index))
             .map(|(index, _)| *index)
             .collect();
         for index in stale {
@@ -592,7 +592,7 @@ impl ReviewState {
         if !is_edit {
             return Task::none();
         }
-        let text = content.text();
+        let text = content_text(content);
         let Some(segment) = self.segments().get(index) else {
             return Task::none();
         };
@@ -929,6 +929,12 @@ pub fn background<T: Send + 'static>(
     })
 }
 
+/// The text with plain newlines, whatever line ending was pasted.
+fn content_text(content: &text_editor::Content) -> String {
+    let lines: Vec<_> = content.lines().map(|line| line.text).collect();
+    lines.join("\n")
+}
+
 fn row_height(row: RowHeight) -> f32 {
     2.0 * ROW_PADDING + ROW_HEADER + ROW_GAP + row.editor + row.note
 }
@@ -1176,9 +1182,15 @@ mod tests {
             .edit(0, text_editor::Action::Edit(text_editor::Edit::Enter));
         f.type_into(0, "Fine");
         assert_eq!(f.review.text_of(0), "Intervento 0\nFine");
+        let pasted = std::sync::Arc::new(" a\r\nb".to_string());
+        let _ = f.review.edit(
+            0,
+            text_editor::Action::Edit(text_editor::Edit::Paste(pasted)),
+        );
+        assert_eq!(f.review.text_of(0), "Intervento 0\nFine a\nb");
         for text in ["", "a", "a\nb", "a\n", "a\n\n"] {
             let content: text_editor::Content = text_editor::Content::with_text(text);
-            assert_eq!(content.text(), text);
+            assert_eq!(content_text(&content), text);
         }
     }
 

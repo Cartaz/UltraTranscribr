@@ -75,12 +75,15 @@ impl<D: ?Sized> Drop for WaylandDisplayImpl<D> {
     }
 }
 
+/// PATCHED: how many buffers are kept besides the front and the back one.
+const MAX_HELD: usize = 2;
+
 #[derive(Debug)]
 pub struct WaylandImpl<D: ?Sized, W: ?Sized> {
     display: Arc<WaylandDisplayImpl<D>>,
     surface: Option<wl_surface::WlSurface>,
     buffers: Option<(WaylandBuffer, WaylandBuffer)>,
-    /// PATCHED: former back buffers that the compositor still holds.
+    /// PATCHED: former back buffers, at most `MAX_HELD`.
     held: Vec<WaylandBuffer>,
     size: Option<(NonZeroI32, NonZeroI32)>,
 
@@ -211,29 +214,30 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
             // PATCHED: never wait for the release of the back buffer. A compositor that does not
             // paint the window, because another one covers it, keeps both buffers until the
             // window is visible again, and the wait would stop the whole event loop.
-            let mut event_queue = self
-                .display
-                .event_queue
-                .lock()
-                .unwrap_or_else(|x| x.into_inner());
             if !back.released() {
-                event_queue.roundtrip(&mut State).map_err(|err| {
-                    SoftBufferError::PlatformError(
-                        Some("Wayland dispatch failure".to_string()),
-                        Some(Box::new(err)),
-                    )
-                })?;
+                let mut event_queue = self
+                    .display
+                    .event_queue
+                    .lock()
+                    .unwrap_or_else(|x| x.into_inner());
+                // The socket is read by the event loop of the window: reading it here would wait
+                // for the other threads that are about to read it.
+                let _ = event_queue.dispatch_pending(&mut State);
             }
-            drop(event_queue);
-            self.held.retain(|buffer| !buffer.released());
             if !back.released() {
-                let spare = WaylandBuffer::new(
-                    &self.display.shm,
-                    width.get(),
-                    height.get(),
-                    &self.display.qh,
-                );
-                self.held.push(std::mem::replace(back, spare));
+                if let Some(free) = self.held.iter_mut().find(|buffer| buffer.released()) {
+                    std::mem::swap(back, free);
+                } else if self.held.len() < MAX_HELD {
+                    let new = WaylandBuffer::new(
+                        &self.display.shm,
+                        width.get(),
+                        height.get(),
+                        &self.display.qh,
+                    );
+                    self.held.push(std::mem::replace(back, new));
+                }
+                // With no buffer left the held one is drawn again: at worst it tears.
+                back.age = 0;
             }
 
             // Resize, if buffer isn't large enough
