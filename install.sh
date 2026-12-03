@@ -91,7 +91,7 @@ build_key() {
   {
     printf '%s\n' "$revision"
     sha256sum "$ROOT/patches/whisper-vad-word-timestamps.patch"
-    printf '%s\n' 'GGML_SYCL=ON|Release|icx|icpx|whisper-server'
+    printf '%s\n' 'GGML_SYCL=ON|GGML_SYCL_F16=ON|Release|icx|icpx|whisper-server'
     icx --version | head -1
     icpx --version | head -1
     cmake --version | head -1
@@ -279,6 +279,7 @@ build_whisper_runtime() {
   log "Build whisper.cpp SYCL richiesta."
   cmake -S "$WCPP" -B "$WCPP/build" \
     -DGGML_SYCL=ON \
+    -DGGML_SYCL_F16=ON \
     -DWHISPER_BUILD_TESTS=OFF \
     -DWHISPER_BUILD_EXAMPLES=ON \
     -DWHISPER_BUILD_SERVER=ON \

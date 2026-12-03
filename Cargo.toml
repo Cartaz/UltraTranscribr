@@ -1,10 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/suite-ui",
     "crates/ut-core",
     "crates/ut-infra",
     "crates/ut-ui",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -16,7 +18,8 @@ version = "5.5.0"
 suite-platform = { git = "https://github.com/Cartaz/rust-suite-common", rev = "6052cb12fa9f3c40c644ab2929cc7754ef09b44a" }
 suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common", rev = "6052cb12fa9f3c40c644ab2929cc7754ef09b44a" }
 suite-process = { git = "https://github.com/Cartaz/rust-suite-common", rev = "6052cb12fa9f3c40c644ab2929cc7754ef09b44a" }
-suite-ui = { git = "https://github.com/Cartaz/rust-suite-common", rev = "6052cb12fa9f3c40c644ab2929cc7754ef09b44a" }
+# Copy of the shared crate, which still needs iced 0.13.
+suite-ui = { path = "crates/suite-ui" }
 
 # Core / Domain
 serde = { version = "1.0", features = ["derive"] }
@@ -40,11 +43,15 @@ libpulse-binding = "2.28"
 libpulse-simple-binding = "2.28"
 
 # UI
-iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "advanced"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "svg", "image-without-codecs", "advanced", "wayland", "x11"] }
 tiny-skia = "0.11.4"
-cosmic-text = "0.12.1"
-smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
+cosmic-text = "0.15"
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"
+
+[patch.crates-io]
+# 0.4.8 freezes the interface while another window covers it.
+softbuffer = { path = "vendor/softbuffer" }
 
 [profile.release]
 opt-level = 3

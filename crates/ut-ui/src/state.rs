@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use iced::widget::{scrollable, svg};
+use iced::widget::{self, svg};
 use iced::{Size, window};
 use suite_dbus::tray::{SimpleTrayEvent, SimpleTrayHandle};
 use ut_core::languages::meeting_language;
@@ -404,7 +404,7 @@ pub struct AppState {
     pub qwen: QwenModelsStatus,
     pub review: ReviewState,
     pub meeting_audio: Option<PathBuf>,
-    pub meeting_scroll: scrollable::Id,
+    pub meeting_scroll: widget::Id,
 
     pub history_query: String,
     pub history: Vec<TranscriptSessionSummary>,

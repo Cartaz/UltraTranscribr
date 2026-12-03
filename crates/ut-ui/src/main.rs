@@ -10,13 +10,15 @@ mod update;
 mod views;
 mod widgets;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iced::widget::{scrollable, svg};
+use iced::futures::channel::mpsc::Sender;
+use iced::widget::{self, svg};
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
 use suite_dbus::DesktopNotifier;
 use suite_dbus::tray::{SimpleTrayConfig, spawn_simple_tray};
@@ -94,10 +96,13 @@ fn main() -> iced::Result {
         #[cfg(feature = "capture")]
         capture,
     };
-    iced::daemon(title, update::update, view)
+    let launch = RefCell::new(Some(launch));
+    let boot = move || boot(launch.take().expect("iced boots the program once"));
+    iced::daemon(boot, update::update, view)
+        .title(title)
         .theme(theme)
         .subscription(subscription)
-        .run_with(move || boot(launch))
+        .run()
 }
 
 /// Headless commands, for the installer and for diagnostics.
@@ -285,7 +290,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         qwen: controller.qwen_status(),
         review: ReviewState::default(),
         meeting_audio: None,
-        meeting_scroll: scrollable::Id::unique(),
+        meeting_scroll: widget::Id::unique(),
         history_query: String::new(),
         history: Vec::new(),
         history_selected: None,
@@ -335,7 +340,7 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     let mut subscriptions = vec![
         window::close_requests().map(Message::WindowCloseRequested),
         window::resize_events().map(|(_, size)| Message::WindowResized(size)),
-        keyboard::on_key_press(shortcut),
+        keyboard::listen().filter_map(shortcut),
         Subscription::run(termination_signals),
     ];
     if !state.is_capturing_ui() {
@@ -345,8 +350,11 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     Subscription::batch(subscriptions)
 }
 
-fn shortcut(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+fn shortcut(event: keyboard::Event) -> Option<Message> {
     use crate::review::ReviewMsg;
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
     if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
         return Some(Message::Escape);
     }
@@ -373,7 +381,7 @@ fn shortcut(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Messag
 
 /// The first SIGTERM/SIGINT asks for an orderly stop, the second one forces it.
 fn termination_signals() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(1, |mut output| async move {
+    iced::stream::channel(1, |mut output: Sender<Message>| async move {
         use iced::futures::SinkExt;
         use tokio::signal::unix::{SignalKind, signal};
 

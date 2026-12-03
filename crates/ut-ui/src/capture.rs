@@ -238,7 +238,7 @@ pub fn update(state: &mut AppState, message: CaptureMsg) -> Option<Task<Message>
                 _ => state.view = NavView::Live,
             }
             state.sync_review_rows();
-            let scroll = scrollable::scroll_to(
+            let scroll = iced::widget::operation::scroll_to(
                 state.meeting_scroll.clone(),
                 scrollable::AbsoluteOffset { x: 0.0, y: scroll },
             );
@@ -254,7 +254,7 @@ pub fn update(state: &mut AppState, message: CaptureMsg) -> Option<Task<Message>
             let name = format!("{}-{}x{}.png", PAGES[step], capture.width, capture.height);
             let path = capture.output_dir.join(name);
             let pixmap = tiny_skia::IntSize::from_wh(shot.size.width, shot.size.height)
-                .and_then(|size| tiny_skia::Pixmap::from_vec(shot.bytes.to_vec(), size));
+                .and_then(|size| tiny_skia::Pixmap::from_vec(shot.rgba.to_vec(), size));
             match pixmap.map(|p| p.save_png(&path)) {
                 Some(Ok(())) => println!("{}", path.display()),
                 _ => eprintln!("Schermata non salvata: {}", path.display()),

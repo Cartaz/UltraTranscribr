@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{self, Paragraph as _};
-use iced::widget::{scrollable, text_editor};
+use iced::widget::{self, scrollable, text_editor};
 use iced::{Font, Pixels, Size, Task, alignment};
 use serde_json::Value;
 use ut_core::meeting_alignment::{ReviewSegment, speaker_label};
@@ -117,8 +117,8 @@ pub struct ReviewState {
     pub conflicts_expanded: bool,
     pub rerun_speakers: String,
     pub active: Vec<usize>,
-    pub list_id: scrollable::Id,
-    pub index_id: scrollable::Id,
+    pub list_id: widget::Id,
+    pub index_id: widget::Id,
 
     edits: BTreeMap<usize, String>,
     owner: String,
@@ -155,8 +155,8 @@ impl Default for ReviewState {
             conflicts_expanded: false,
             rerun_speakers: "0".to_string(),
             active: Vec::new(),
-            list_id: scrollable::Id::unique(),
-            index_id: scrollable::Id::unique(),
+            list_id: widget::Id::unique(),
+            index_id: widget::Id::unique(),
             edits: BTreeMap::new(),
             owner: uuid::Uuid::new_v4().simple().to_string(),
             revision: 0,
@@ -559,7 +559,7 @@ impl ReviewState {
         } else {
             self.list_offset = target;
         }
-        scrollable::scroll_to(id, scrollable::AbsoluteOffset { x: 0.0, y: target })
+        widget::operation::scroll_to(id, scrollable::AbsoluteOffset { x: 0.0, y: target })
     }
 
     fn scrolled(&mut self, viewport: scrollable::Viewport, index_list: bool) {
@@ -929,13 +929,10 @@ pub fn background<T: Send + 'static>(
     })
 }
 
-/// The editor always appends a newline to its text.
+/// The text with plain newlines, whatever line ending was pasted.
 fn content_text(content: &text_editor::Content) -> String {
-    let mut text = content.text();
-    if text.ends_with('\n') {
-        text.pop();
-    }
-    text
+    let lines: Vec<_> = content.lines().map(|line| line.text).collect();
+    lines.join("\n")
 }
 
 fn row_height(row: RowHeight) -> f32 {
@@ -949,8 +946,8 @@ fn measure(content: &str, size: f32, width: f32) -> f32 {
         size: Pixels(size),
         line_height: text::LineHeight::default(),
         font: Font::DEFAULT,
-        horizontal_alignment: alignment::Horizontal::Left,
-        vertical_alignment: alignment::Vertical::Top,
+        align_x: text::Alignment::Left,
+        align_y: alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
         wrapping: text::Wrapping::Word,
     });
@@ -1165,14 +1162,36 @@ mod tests {
         assert!(f.drain().is_empty());
         assert!(f.review.is_settled());
         assert_eq!(f.stored(1), "Intervento 1", "undo reverts the typed text");
-        assert_eq!(content_text(f.review.editor(1).unwrap()), "Intervento 1");
+        assert_eq!(f.review.editor(1).unwrap().text(), "Intervento 1");
         f.review.enqueue(ReviewWrite::Redo);
         f.drain();
         assert_eq!(f.stored(1), "Ah, Intervento 1");
-        assert_eq!(
-            content_text(f.review.editor(1).unwrap()),
-            "Ah, Intervento 1"
+        assert_eq!(f.review.editor(1).unwrap().text(), "Ah, Intervento 1");
+    }
+
+    #[test]
+    fn the_editor_gives_back_the_text_it_shows() {
+        let mut f = fixture(1);
+        let _ = f.review.edit(
+            0,
+            text_editor::Action::Move(text_editor::Motion::DocumentEnd),
         );
+        assert!(!f.review.is_dirty());
+        let _ = f
+            .review
+            .edit(0, text_editor::Action::Edit(text_editor::Edit::Enter));
+        f.type_into(0, "Fine");
+        assert_eq!(f.review.text_of(0), "Intervento 0\nFine");
+        let pasted = std::sync::Arc::new(" a\r\nb".to_string());
+        let _ = f.review.edit(
+            0,
+            text_editor::Action::Edit(text_editor::Edit::Paste(pasted)),
+        );
+        assert_eq!(f.review.text_of(0), "Intervento 0\nFine a\nb");
+        for text in ["", "a", "a\nb", "a\n", "a\n\n"] {
+            let content: text_editor::Content = text_editor::Content::with_text(text);
+            assert_eq!(content_text(&content), text);
+        }
     }
 
     #[test]

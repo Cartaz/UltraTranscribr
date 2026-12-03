@@ -3,7 +3,7 @@
 use iced::widget::{
     Column, button, column, container, keyed_column, row, scrollable, text, text_editor, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use serde_json::Value;
 use suite_ui::{ThemeTokens, neu_inset, styles};
 use ut_core::languages::{format_timestamp_mmss, source_name};
@@ -203,7 +203,7 @@ fn plain_button(_: &iced::Theme, _: button::Status) -> button::Style {
         background: None,
         text_color: ThemeTokens::TEXT,
         border: Border::default(),
-        shadow: Shadow::default(),
+        ..button::Style::default()
     }
 }
 
@@ -315,7 +315,7 @@ fn view_list(state: &AppState) -> Element<'_, Message> {
     let review = &state.review;
     let document = review.mode == ReviewLayoutMode::Document;
     let rows = review.visible_rows();
-    let spacing = if document { 2 } else { 8 };
+    let spacing = if document { 2.0 } else { 8.0 };
 
     // Keyed, so that focus and cursor stay with their segment while the list scrolls.
     let list = keyed_column(rows.clone().map(|index| (index, view_row(state, index))))
@@ -324,9 +324,7 @@ fn view_list(state: &AppState) -> Element<'_, Message> {
     let content = column![
         container(text("")).height(Length::Fixed(review.space_before(&rows))),
         list,
-        container(text("")).height(Length::Fixed(
-            review.space_after(&rows) + f32::from(spacing)
-        )),
+        container(text("")).height(Length::Fixed(review.space_after(&rows) + spacing)),
     ]
     .padding(LIST_PADDING);
     scrollable(content)
@@ -396,7 +394,7 @@ fn view_index_row(state: &AppState, index: usize) -> Element<'_, Message> {
         })),
         text_color: ThemeTokens::TEXT,
         border: accent_border(selected),
-        shadow: Shadow::default(),
+        ..button::Style::default()
     })
     .on_press(send(ReviewMsg::Select(index)));
     container(entry).height(Length::Fixed(INDEX_ROW)).into()
