@@ -22,7 +22,7 @@ use crate::audio::{PulseCaptureHandle, StreamRouteLease};
 use crate::media::{mix_recordings, normalize_media_to_flac, recording_info};
 use crate::meeting_store::LoadedMeeting;
 use crate::recorder::MicrophoneRecorder;
-use crate::xpu_worker::{QwenManifest, XpuStage, acquire_engine, run_xpu_stage};
+use crate::xpu_worker::{QwenManifest, XpuStage, run_xpu_stage};
 
 const ASR_MODEL: &str = "Qwen3-ASR-1.7B";
 const PIPELINE: &str = "qwen_meeting";
@@ -787,7 +787,7 @@ impl AppController {
         diarization_models: Option<&Path>,
         store_status: bool,
     ) -> Result<(), String> {
-        let _engine = acquire_engine(&self.whisper, &self.gpu_guard)?;
+        let _engine = self.acquire_engine().await?;
         locked(&self.meeting).engine_running = true;
         let logs = self.paths.cache_dir.join("logs");
         let mut completed = 0;
@@ -934,22 +934,10 @@ impl AppController {
         self.run_stages(run, audio, stages, work.path(), Some(models), false)
             .await?;
         let turns = Diarization::read(work.path())?;
-        // Read again: the review may have been edited while the worker was running.
         let meeting = self
             .meetings
             .get(&run.id)
             .ok_or_else(|| "Riunione non trovata.".to_string())?;
-        let (mut exclusive, mut regular) = (turns.exclusive.clone(), turns.regular.clone());
-        if !meeting.metadata.diarization_segments.is_empty() {
-            let mapping =
-                build_speaker_id_mapping(&meeting.metadata.diarization_segments, &exclusive);
-            exclusive = remap_speaker_ids(&exclusive, &mapping);
-            regular = remap_speaker_ids(&regular, &mapping);
-        }
-        let mut review = align_speakers(&meeting.session.segments, &exclusive, &regular);
-        if !meeting.metadata.review_segments.is_empty() {
-            review = preserve_review_edits(&meeting.metadata.review_segments, &review);
-        }
         if QWEN_PIPELINES.contains(&pipeline) {
             let mut stored = meeting
                 .metadata
@@ -973,15 +961,37 @@ impl AppController {
             self.meetings
                 .set_processing_pipeline(&run.id, pipeline, Value::Object(stored))?;
         }
-        self.meetings.set_diarization(
+        // The review may be edited while the worker runs, and up to the moment it is replaced.
+        while !self.replace_speakers(run, &turns)? {}
+        self.meetings
+            .set_status(&run.id, "completed", meeting.session.status != "completed")
+    }
+
+    /// `false` when the review was edited meanwhile: the edit must be merged too.
+    fn replace_speakers(&self, run: &MeetingRun, turns: &Diarization) -> Result<bool, String> {
+        let meeting = self
+            .meetings
+            .get(&run.id)
+            .ok_or_else(|| "Riunione non trovata.".to_string())?;
+        let (mut exclusive, mut regular) = (turns.exclusive.clone(), turns.regular.clone());
+        if !meeting.metadata.diarization_segments.is_empty() {
+            let mapping =
+                build_speaker_id_mapping(&meeting.metadata.diarization_segments, &exclusive);
+            exclusive = remap_speaker_ids(&exclusive, &mapping);
+            regular = remap_speaker_ids(&regular, &mapping);
+        }
+        let mut review = align_speakers(&meeting.session.segments, &exclusive, &regular);
+        if !meeting.metadata.review_segments.is_empty() {
+            review = preserve_review_edits(&meeting.metadata.review_segments, &review);
+        }
+        self.meetings.replace_diarization(
             &run.id,
+            Some(meeting.metadata.review_revision),
             exclusive,
             review,
             Some(regular),
             Some(run.speakers),
-        )?;
-        self.meetings
-            .set_status(&run.id, "completed", meeting.session.status != "completed")
+        )
     }
 
     // ---- Startup recovery ----

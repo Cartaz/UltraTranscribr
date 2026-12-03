@@ -137,6 +137,8 @@ pub struct WhisperBackend {
     logs_dir: PathBuf,
     settings: Mutex<Settings>,
     pool: Mutex<Option<Pool>>,
+    /// Servers being stopped. Held while reaping: a new pool waits for their port and GPU memory.
+    reaping: Mutex<Vec<ServerInstance>>,
     lifecycle: tokio::sync::Mutex<()>,
     users: Arc<AtomicUsize>,
     http: reqwest::Client,
@@ -151,6 +153,7 @@ impl WhisperBackend {
             logs_dir,
             settings: Mutex::new(settings),
             pool: Mutex::new(None),
+            reaping: Mutex::new(Vec::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             users: Arc::new(AtomicUsize::new(0)),
             http: reqwest::Client::builder()
@@ -375,23 +378,39 @@ impl WhisperBackend {
 
     /// Stops and reaps the whole pool; fails if a process survives (the GPU is not free).
     pub fn stop(&self) -> Result<(), String> {
+        self.stop_pool(false).map(|_| ())
+    }
+
+    /// Like `stop`, but `false` leaves the server to who is using it. An user acquired before
+    /// looking at the server always finds it untouched.
+    pub fn stop_unused(&self) -> Result<bool, String> {
+        self.stop_pool(true)
+    }
+
+    fn stop_pool(&self, only_unused: bool) -> Result<bool, String> {
         if self.is_external() {
-            return Ok(());
+            return Ok(!only_unused || self.active_users() == 0);
         }
-        let pool = self.pool.lock().map_err(|_| "lock poisoned")?.take();
-        let Some(mut pool) = pool else {
-            return Ok(());
-        };
-        pool.scheduler.close();
-        let mut survivors = false;
-        for instance in &mut pool.instances {
+        let mut reaping = self.reaping.lock().map_err(|_| "lock poisoned")?;
+        {
+            let mut pool = self.pool.lock().map_err(|_| "lock poisoned")?;
+            if only_unused && self.active_users() > 0 {
+                return Ok(false);
+            }
+            if let Some(pool) = pool.take() {
+                pool.scheduler.close();
+                reaping.extend(pool.instances);
+            }
+        }
+        for instance in reaping.iter_mut() {
             instance.process.stop_and_reap(Duration::from_secs(3));
-            survivors |= matches!(instance.process.try_wait(), Ok(None));
         }
-        if survivors {
-            return Err("Whisper non si è arrestato: cambio motore interrotto".to_string());
+        reaping.retain_mut(|i| matches!(i.process.try_wait(), Ok(None)));
+        if reaping.is_empty() {
+            Ok(true)
+        } else {
+            Err("Whisper non si è arrestato: cambio motore interrotto".to_string())
         }
-        Ok(())
     }
 
     pub async fn transcribe(

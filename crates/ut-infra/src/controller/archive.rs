@@ -77,7 +77,7 @@ impl AppController {
 
     fn player_release(&self, id: &str) {
         let playing = self.player.source();
-        if playing.is_some() && playing == self.meetings.playback_path(id) {
+        if playing.is_some_and(|path| self.meetings.owns_audio(id, &path)) {
             self.player.load(None);
         }
     }

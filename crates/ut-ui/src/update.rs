@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use iced::{Size, Task, window};
 use suite_dbus::tray::SimpleTrayEvent;
+use suite_platform::atomic_write_bytes;
 use ut_core::settings::Settings;
 use ut_core::transcript_export::render_export;
 use ut_infra::controller::{FileRequest, MeetingBatchEntry, MeetingSourceSpec};
@@ -397,6 +398,15 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
 
+        Message::MeetingAudio(id, path) => {
+            if state.review.id() == Some(id.as_str()) {
+                state.meeting_audio = path;
+                if !state.player_owns(PlayerTarget::Meeting) {
+                    state.controller.player.load(state.meeting_audio.clone());
+                }
+            }
+            Task::none()
+        }
         Message::ArchiveRefresh => {
             state.refresh_archive();
             Task::none()
@@ -669,8 +679,9 @@ fn tick(state: &mut AppState) -> Task<Message> {
     {
         save_window_size(state);
     }
-    if let Some(message) = ctrl.take_notifications().pop() {
-        state.notify(message);
+    let notifications = ctrl.take_notifications();
+    if !notifications.is_empty() {
+        state.notify(notifications.join(" · "));
         state.refresh_archive();
     }
     state.live_sessions = ctrl.live_sessions_snapshot();
@@ -704,9 +715,14 @@ fn tick(state: &mut AppState) -> Task<Message> {
         if completed && settled && (free || state.view != NavView::Meeting) {
             tasks.push(open_meeting(state, &id));
         } else if completed && free && !settled {
-            // The segments on screen no longer exist: what was being typed becomes a draft.
-            match state.review.store_drafts(&ctrl) {
-                Ok(()) => tasks.push(open_meeting(state, &id)),
+            // The segments on screen no longer exist.
+            match state.review.store_before_reload(&ctrl) {
+                Ok(lost) => {
+                    tasks.push(open_meeting(state, &id));
+                    if let Some(e) = lost {
+                        state.notify(format!("Una modifica non è stata applicata: {e}"));
+                    }
+                }
                 Err(e) => state.notify(e),
             }
         }
@@ -742,7 +758,7 @@ fn confirmed(state: &mut AppState, action: ConfirmAction) -> Task<Message> {
             })
         }
         ConfirmAction::DeleteMeetingAudio(id) => ctrl.delete_meeting_audio(&id).map(|_| {
-            state.meeting_audio = ctrl.meetings.playback_path(&id);
+            state.meeting_audio = None;
             "Audio della riunione eliminato."
         }),
         ConfirmAction::DeleteRecording(id) => ctrl.delete_live_recording(&id).map(|_| {
@@ -816,7 +832,7 @@ fn export_history(
             .ok_or_else(|| "Genera il profilo prima di esportarlo.".to_string())?
     };
     let content = render_export(text, &session.segments, format)?;
-    std::fs::write(path, content).map_err(|e| e.to_string())?;
+    atomic_write_bytes(path, content.as_bytes(), 0o644).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
 }
 
@@ -886,26 +902,35 @@ pub fn open_meeting(state: &mut AppState, id: &str) -> Task<Message> {
         .read_quality_issues(id)
         .iter()
         .any(|issue| !is_recovered(issue));
+    let reopened = state.review.id() == Some(id);
     if let Some(notice) = state.review.open(loaded, doubtful) {
         state.notify(notice);
     }
-    state.meeting_audio = state
-        .review
-        .id()
-        .and_then(|id| ctrl.meetings.playback_path(id));
-    if !state.player_owns(PlayerTarget::Meeting) {
-        ctrl.player.load(state.meeting_audio.clone());
+    let mut tasks = Vec::new();
+    if !reopened {
+        if state.player_owns(PlayerTarget::Meeting) {
+            ctrl.player.load(None);
+        }
+        state.meeting_audio = None;
+    }
+    if let Some(id) = state.review.id().map(str::to_string) {
+        // The original recording is verified: hashing a long video takes seconds.
+        let target = id.clone();
+        tasks.push(background(
+            move || ctrl.meetings.playback_path(&target),
+            move |path| Message::MeetingAudio(id, path.ok().flatten()),
+        ));
     }
     let scroll = iced::widget::scrollable::scroll_to(
         state.review.list_id.clone(),
         iced::widget::scrollable::AbsoluteOffset::default(),
     );
+    tasks.push(scroll);
     if state.review.is_dirty() {
         // Drafts recovered from an interrupted session.
-        Task::batch([scroll, state.review.schedule_save()])
-    } else {
-        scroll
+        tasks.push(state.review.schedule_save());
     }
+    Task::batch(tasks)
 }
 
 fn review(state: &mut AppState, message: ReviewMsg) -> Task<Message> {

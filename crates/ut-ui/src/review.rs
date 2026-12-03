@@ -329,8 +329,26 @@ impl ReviewState {
         self.rebuild();
     }
 
-    /// Keeps the unsaved edits as drafts before the segments change under them.
-    pub fn store_drafts(&mut self, ctrl: &AppController) -> Result<(), String> {
+    /// Keeps what is not stored yet before the segments on screen are replaced: text becomes a
+    /// draft, names and speakers are written. Returns why one of these was refused.
+    pub fn store_before_reload(&mut self, ctrl: &AppController) -> Result<Option<String>, String> {
+        let Some(id) = self.id().map(str::to_string) else {
+            return Ok(None);
+        };
+        self.store_drafts(ctrl)?;
+        self.enqueue_names();
+        let mut refused = None;
+        for write in std::mem::take(&mut self.queue) {
+            if matches!(write, ReviewWrite::Name(..) | ReviewWrite::Speaker(..))
+                && let Err(e) = write.run(ctrl, &id)
+            {
+                refused = Some(e);
+            }
+        }
+        Ok(refused)
+    }
+
+    fn store_drafts(&mut self, ctrl: &AppController) -> Result<(), String> {
         let Some(id) = self.id().map(str::to_string) else {
             return Ok(());
         };
@@ -1246,11 +1264,15 @@ mod tests {
             .unwrap();
         assert!(stale.run(&f.ctrl, &f.id).is_err());
         assert!(speaker.run(&f.ctrl, &f.id).is_err());
-        f.review.store_drafts(&f.ctrl).unwrap();
+        f.review.enqueue(speaker);
+        let refused = f.review.store_before_reload(&f.ctrl).unwrap();
+        assert!(refused.is_some(), "the assignment has no segment any more");
         f.review.open(f.ctrl.get_meeting(&f.id), false);
         assert!(f.review.is_settled());
         assert!(f.review.recovered_drafts.contains("bozza Intervento 1"));
         assert_eq!(f.stored(1), "Intervento 2");
+        let names = f.ctrl.get_meeting(&f.id).unwrap().metadata.speaker_names;
+        assert_eq!(names["SPEAKER_00"], "Anna");
     }
 
     #[test]

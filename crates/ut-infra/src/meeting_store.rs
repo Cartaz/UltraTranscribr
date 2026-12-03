@@ -241,8 +241,32 @@ impl MeetingStore {
         speaker_diarization_segments: Option<Vec<DiarizationTurn>>,
         num_speakers: Option<u32>,
     ) -> Result<(), String> {
+        self.replace_diarization(
+            session_id,
+            None,
+            diarization_segments,
+            review_segments,
+            speaker_diarization_segments,
+            num_speakers,
+        )
+        .map(|_| ())
+    }
+
+    /// `false` without writing when the review changed after `revision`.
+    pub fn replace_diarization(
+        &self,
+        session_id: &str,
+        revision: Option<u64>,
+        diarization_segments: Vec<DiarizationTurn>,
+        review_segments: Vec<ReviewSegment>,
+        speaker_diarization_segments: Option<Vec<DiarizationTurn>>,
+        num_speakers: Option<u32>,
+    ) -> Result<bool, String> {
         let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_string())?;
         let mut data = self.require_meta(session_id)?;
+        if revision.is_some_and(|r| r != data.review_revision) {
+            return Ok(false);
+        }
         data.diarization_segments = diarization_segments;
         if let Some(reg) = speaker_diarization_segments {
             data.speaker_diarization_segments = reg;
@@ -255,7 +279,8 @@ impl MeetingStore {
         if let Some(n) = num_speakers {
             data.num_speakers = n;
         }
-        self.write_meta(session_id, &data)
+        self.write_meta(session_id, &data)?;
+        Ok(true)
     }
 
     pub fn retain_original(
@@ -855,6 +880,18 @@ impl MeetingStore {
         data.review_redo.clear();
         data.review_revision += 1;
         self.write_meta(session_id, data)
+    }
+
+    /// True for a track or mix of this meeting; unlike `playback_path` it verifies nothing.
+    pub fn owns_audio(&self, session_id: &str, path: &Path) -> bool {
+        let Ok(path) = fs::canonicalize(path) else {
+            return false;
+        };
+        let data = {
+            let _guard = self.lock.lock();
+            self.read_meta(session_id).ok().flatten()
+        };
+        data.is_some_and(|data| self.audio_paths(&data).contains(&path))
     }
 
     fn audio_paths(&self, data: &MeetingMetadata) -> Vec<PathBuf> {

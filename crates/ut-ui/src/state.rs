@@ -260,6 +260,8 @@ pub enum Message {
     Dictation(DictationEvent),
     Injector(InjectorEvent),
     OverlayExpired(u64),
+    /// The verified recording of the meeting just opened.
+    MeetingAudio(String, Option<PathBuf>),
 
     #[cfg(feature = "capture")]
     Capture(CaptureMsg),

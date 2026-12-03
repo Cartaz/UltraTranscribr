@@ -16,7 +16,7 @@ use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::sample::{Format, Spec};
 use libpulse_binding::stream::Direction;
 use libpulse_simple_binding::Simple;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use suite_platform::atomic_write_bytes;
 use ut_core::audio_math::StreamingLinearResampler;
 use ut_core::audio_routing::{
@@ -483,13 +483,19 @@ impl StreamRouteLease {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        let originals: Map<String, Value> = origs
+            .into_iter()
+            .map(|(id, sink)| (id.to_string(), Value::String(sink)))
+            .collect();
+        let route = json!({"sink_name": self.sink_name, "original_sinks": originals});
+        let moves = query_audio_inventory()
+            .map(|inventory| stale_route_moves(&[route], &inventory))
+            .unwrap_or_default();
         let _ = with_pulse_context(|ml, ctx| {
             let mut intro = ctx.introspect();
-            for (sid, target) in origs {
-                if !target.is_empty() {
-                    let op = intro.move_sink_input_by_name(sid, &target, None);
-                    drive_op(ml, op);
-                }
+            for (stream_id, target) in moves {
+                let op = intro.move_sink_input_by_name(stream_id, &target, None);
+                drive_op(ml, op);
             }
             let op = intro.unload_module(self.module_id, |_| {});
             drive_op(ml, op);

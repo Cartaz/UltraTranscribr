@@ -145,6 +145,18 @@ fn meeting_store_undo_redo_drafts_and_strict_original_verification() {
     );
     assert_eq!(loaded.metadata.review_undo.len(), 1);
 
+    // A rerun computed on an older review must not replace the edit
+    let revision = loaded.metadata.review_revision;
+    assert!(
+        !store
+            .replace_diarization(&sid, Some(revision - 1), vec![], vec![], None, None)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get(&sid).unwrap().metadata.review_segments[0].text,
+        "Modifica 2"
+    );
+
     // Undo restores original; redo restores Modifica 2
     store.undo_review(&sid, false).unwrap();
     assert_eq!(

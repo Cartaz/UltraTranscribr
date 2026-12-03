@@ -397,6 +397,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn python_times_are_read_bit_for_bit() {
+        for text in [
+            "0.41000000000000003",
+            "60.480000000000004",
+            "1234.5600000000002",
+        ] {
+            let value: f64 = serde_json::from_str(text).unwrap();
+            assert_eq!(value, text.parse::<f64>().unwrap());
+            assert_eq!(serde_json::to_string(&value).unwrap(), text);
+        }
+    }
+
+    #[test]
     fn review_key_matches_python_sha256() {
         let row = ReviewSegment {
             start: 0.0,

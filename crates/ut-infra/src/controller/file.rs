@@ -22,7 +22,7 @@ use super::{AppController, locked};
 use crate::history_store::TranscriptHistoryStore;
 use crate::media::{convert_media_to_wav, decode_media_to_pcm16_file};
 use crate::whisper::{TranscribeRequest, encode_pcm16_to_wav};
-use crate::xpu_worker::{XpuStage, acquire_engine, run_xpu_stage};
+use crate::xpu_worker::{XpuStage, run_xpu_stage};
 
 const MAX_ATTEMPTS: usize = 3;
 const PROMPT_CHARS: usize = 500;
@@ -257,7 +257,7 @@ impl AppController {
                     .pop_front()
                     .and_then(|id| state.jobs.iter().find(|j| j.id == id).cloned());
                 state.active_id = next.as_ref().map(|j| j.id.clone());
-                if next.is_none() {
+                if next.is_none() && !cancel.is_cancelled() {
                     state.cancel = None;
                 }
                 next
@@ -294,11 +294,13 @@ impl AppController {
             }
         }
         // A cancelled request may still be running on the GPU: free it if nobody else is using it.
-        if cancel.is_cancelled()
-            && self.whisper.active_users() == 0
-            && let Err(e) = self.whisper.stop()
-        {
-            self.notify_error(e);
+        if cancel.is_cancelled() {
+            let ctrl = Arc::clone(&self);
+            let stopped = tokio::task::spawn_blocking(move || ctrl.whisper.stop_unused()).await;
+            if let Ok(Err(e)) = stopped {
+                self.notify_error(e);
+            }
+            locked(&self.file).cancel = None;
         }
     }
 
@@ -404,7 +406,7 @@ impl AppController {
                 .map_err(|e| e.to_string())??;
         }
         let stage_dir = work.join("demucs");
-        let gpu = acquire_engine(&self.whisper, &self.gpu_guard)?;
+        let gpu = self.acquire_engine().await?;
         let logs = self.paths.cache_dir.join("logs");
         run_xpu_stage(
             XpuStage {

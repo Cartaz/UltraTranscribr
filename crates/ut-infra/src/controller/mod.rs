@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use suite_platform::LogBuffer;
+use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 use ut_core::settings::Settings;
 
@@ -61,6 +62,9 @@ pub struct AppController {
     backend_status: Mutex<String>,
     /// Held while whisper-server starts.
     backend_start: tokio::sync::Mutex<()>,
+    /// Held while the model is loaded at startup, which any meeting interrupts.
+    preload: tokio::sync::Mutex<()>,
+    preload_cancel: CancellationToken,
     notifications: Mutex<VecDeque<String>>,
     shutting_down: AtomicBool,
     live: Mutex<Vec<Arc<live::LiveSession>>>,
@@ -121,6 +125,8 @@ impl AppController {
             settings: Mutex::new(settings),
             backend_status: Mutex::new(String::new()),
             backend_start: tokio::sync::Mutex::new(()),
+            preload: tokio::sync::Mutex::new(()),
+            preload_cancel: CancellationToken::new(),
             notifications: Mutex::new(VecDeque::new()),
             shutting_down: AtomicBool::new(false),
             live: Mutex::new(Vec::new()),
@@ -178,13 +184,12 @@ impl AppController {
                 );
             }
             // A server still loading would come up with the old settings.
-            if self.whisper.active_users() > 0 {
+            if !self.whisper.stop_unused()? {
                 return Err(
                     "Attendi il caricamento del modello prima di modificare il backend."
                         .to_string(),
                 );
             }
-            self.whisper.stop()?;
             self.whisper.reconfigure(candidate.clone())?;
         }
         {
@@ -405,13 +410,22 @@ impl AppController {
         {
             return;
         }
-        let cancel = CancellationToken::new();
+        let _loading = self.preload.lock().await;
         if let Err(e) = self
-            .ensure_backend(&cfg, cfg.vad_filter, true, true, &cancel)
+            .ensure_backend(&cfg, cfg.vad_filter, true, true, &self.preload_cancel)
             .await
+            && !self.preload_cancel.is_cancelled()
         {
             self.error(&format!("Precaricamento del modello fallito: {e}"));
         }
+    }
+
+    /// Takes the GPU for the XPU workers. The preload gives way: the server it starts would be
+    /// stopped at once.
+    async fn acquire_engine(&self) -> Result<OwnedMutexGuard<()>, String> {
+        self.preload_cancel.cancel();
+        let _preload_ended = self.preload.lock().await;
+        crate::xpu_worker::acquire_engine(&self.whisper, &self.gpu_guard)
     }
 
     // ---- Shutdown ----
@@ -423,6 +437,7 @@ impl AppController {
         }
         self.info("Arresto ordinato UltraTranscribr");
         self.cancel_model_operations();
+        self.preload_cancel.cancel();
         self.abort_dictation();
         self.close_meeting_batch();
         self.cancel_file_batch();
