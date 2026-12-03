@@ -79,8 +79,10 @@ requirements_imports_ok() {
 requirements_key() {
   {
     "$VENV/bin/python" --version 2>&1
-    printf '%s\n' "$TORCH_VERSION" "$TORCHAUDIO_VERSION" "$TORCHCODEC_VERSION"
-    sha256sum "$ROOT/requirements.txt" "$ROOT/requirements-xpu.txt"
+    printf '%s\n' "$TORCH_VERSION" "$TORCHAUDIO_VERSION" "$TORCHCODEC_VERSION" \
+      "qwen=$INSTALL_QWEN"
+    sha256sum "$ROOT/requirements.txt" "$ROOT/requirements-xpu.txt" \
+      "$ROOT/requirements-qwen.txt"
   } | sha256sum | awk '{print $1}'
 }
 
@@ -110,14 +112,14 @@ write_torch_constraints() {
 install_qwen_dependencies() {
   [[ "$INSTALL_QWEN" == "1" ]] || return 0
   log "Preparazione componenti per il motore delle riunioni..."
-  write_torch_constraints
   "$VENV/bin/pip" install -c "$TORCH_CONSTRAINTS" -r "$ROOT/requirements-qwen.txt"
-  # Check the optional stack without loading weights or starting GPU inference.
-  (cd "$ROOT" && "$VENV/bin/python" - <<'PY'
-from core.qwen_models import QwenModelManager
-QwenModelManager().dependencies()
-PY
-  ) || die "Verifica componenti riunioni fallita"
+}
+
+qwen_dependencies_ok() {
+  [[ "$INSTALL_QWEN" == "1" ]] || return 0
+  # Checks the installed versions without loading weights or touching the GPU.
+  (cd "$ROOT" && "$VENV/bin/python" -c \
+    'from core.qwen_models import QwenModelManager; QwenModelManager().dependencies()')
 }
 
 install_python_dependencies() {
@@ -125,7 +127,8 @@ install_python_dependencies() {
   key="$(requirements_key)"
   if [[ -f "$REQ_MARKER" ]] \
      && [[ "$(cat "$REQ_MARKER")" == "$key" ]] \
-     && requirements_imports_ok; then
+     && requirements_imports_ok \
+     && qwen_dependencies_ok >/dev/null 2>&1; then
     log "Dipendenze Python/XPU invariate: salto pip install."
     return
   fi
@@ -148,28 +151,22 @@ install_python_dependencies() {
   write_torch_constraints
   "$VENV/bin/pip" install -c "$TORCH_CONSTRAINTS" -r "$ROOT/requirements-xpu.txt"
 
+  install_qwen_dependencies
+
   requirements_imports_ok verbose \
     || die "Verifica dipendenze PyTorch XPU/pyannote/Demucs fallita"
+  qwen_dependencies_ok || die "Verifica componenti riunioni fallita"
   key="$(requirements_key)"
   printf '%s\n' "$key" > "$REQ_MARKER"
 }
 
-verify_installed_sycl_binary() {
-  local binary="$1"
-  cd "$ROOT"
-  env -u LD_LIBRARY_PATH "$VENV/bin/python" - "$binary" <<'PY'
-import sys
-from pathlib import Path
-
-from core.whisper_gpu_detect import verify_sycl_binary
-
-binary = sys.argv[1]
-raise SystemExit(0 if verify_sycl_binary(binary, Path.cwd()) else 1)
-PY
+# The application builds the isolated oneAPI environment of whisper-server.
+run_app_command() {
+  env -u LD_LIBRARY_PATH ULTRATRANSCRIBR_ROOT="$INSTALL_DIR" "$INSTALLED_BIN" "$@"
 }
 
 verify_installed_whisper() {
-  verify_installed_sycl_binary "$VENV/bin/whisper-server"
+  run_app_command --check-whisper
 }
 
 remove_legacy_parakeet_runtime() {
@@ -320,18 +317,6 @@ build_whisper_stack() (
   build_whisper_runtime "$key" "$WHISPER_REVISION"
 )
 
-ensure_default_models() {
-  cd "$ROOT"
-  "$VENV/bin/python" - <<'PY'
-from config.constants import ProcessDefaults
-from core.whisper_models import WhisperModelManager
-
-manager = WhisperModelManager()
-print("ASR:", manager.get_model_path(ProcessDefaults.MODEL_SIZE))
-print("VAD:", manager.get_vad_model_path())
-PY
-}
-
 build_and_install_rust() {
   export PATH="$HOME/.cargo/bin:$PATH"
   command -v cargo >/dev/null 2>&1 || die "cargo (Rust toolchain) non trovato"
@@ -393,25 +378,12 @@ EOF
   fi
 }
 
-run_environment_check() {
-  cd "$ROOT"
-  # PyTorch XPU must resolve its wheel-provided Intel runtime. The environment
-  # checker launches whisper-server separately with the isolated oneAPI env.
-  env -u LD_LIBRARY_PATH \
-    ONEAPI_DEVICE_SELECTOR="level_zero:0" \
-    "$VENV/bin/python" -m core.environment_check \
-    || die "Self-check finale fallito. Consulta il report sopra."
-}
-
 main() {
   echo "=== UltraTranscribr (Rust) / Intel SYCL + PyTorch XPU ==="
 
   command -v ffmpeg >/dev/null || die "ffmpeg non trovato"
+  command -v ffprobe >/dev/null || die "ffprobe non trovato"
   command -v sha256sum >/dev/null || die "sha256sum non trovato"
-
-  build_and_install_rust
-  install_desktop_integration
-  chmod +x "$ROOT/install.sh"
 
   if [[ "$RUST_ONLY" != "1" ]]; then
     local py
@@ -420,7 +392,11 @@ main() {
     command -v git >/dev/null || die "git non trovato"
     command -v cmake >/dev/null || die "cmake non trovato"
     command -v ldd >/dev/null || die "ldd non trovato"
+  fi
 
+  build_and_install_rust
+
+  if [[ "$RUST_ONLY" != "1" ]]; then
     if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -V >/dev/null 2>&1; then
       log "Creo ambiente virtuale Python per worker XPU (Qwen/Community-1/Demucs) e whisper-server."
       rm -rf "$VENV"
@@ -428,12 +404,13 @@ main() {
     fi
 
     install_python_dependencies
-    install_qwen_dependencies
     remove_legacy_parakeet_runtime
     build_whisper_stack
-    ensure_default_models
-    run_environment_check
+    run_app_command --prepare-models || die "Download dei modelli Whisper fallito"
+    run_app_command --check || die "Self-check finale fallito. Consulta il report sopra."
   fi
+
+  install_desktop_integration
 
   echo "Installazione completata."
   echo "Avvio: $INSTALLED_BIN"
