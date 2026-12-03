@@ -5,7 +5,7 @@
 use iced::widget::{
     Column, Row, button, column, container, pick_list, row, slider, text, text_editor, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_strong, styles};
 
 pub const COLOR_MUTED_DARK: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 90.0 / 255.0);
@@ -145,7 +145,7 @@ pub fn neu_btn<'a, M: Clone + 'a>(
                 background: None,
                 text_color: color,
                 border: Border::default(),
-                shadow: Shadow::default(),
+                ..button::Style::default()
             }
         });
     if let Some(msg) = on_press {
@@ -201,7 +201,7 @@ pub fn neu_tab_btn<'a, M: Clone + 'a>(
                 background: None,
                 text_color: color,
                 border: Border::default(),
-                shadow: Shadow::default(),
+                ..button::Style::default()
             }
         });
 
@@ -245,7 +245,7 @@ pub fn compact_action<'a, M: Clone + 'a>(
                 width: 0.0,
                 radius: 4.0.into(),
             },
-            shadow: Shadow::default(),
+            ..button::Style::default()
         }
     });
     if let Some(msg) = on_press {
@@ -374,7 +374,7 @@ pub fn neu_toggle<'a, M: Clone + 'a>(
             background: None,
             text_color: ThemeTokens::TEXT,
             border: Border::default(),
-            shadow: Shadow::default(),
+            ..button::Style::default()
         });
     if let Some(msg) = on_toggle {
         btn = btn.on_press(msg);
@@ -536,7 +536,7 @@ pub fn neu_slider(_theme: &iced::Theme, status: slider::Status) -> slider::Style
 
 /// Borderless editor that only shows a background while it has the focus.
 pub fn segment_editor(_theme: &iced::Theme, status: text_editor::Status) -> text_editor::Style {
-    let focused = matches!(status, text_editor::Status::Focused);
+    let focused = matches!(status, text_editor::Status::Focused { .. });
     text_editor::Style {
         background: Background::Color(if focused {
             COLOR_EDITOR_FOCUS
@@ -547,7 +547,6 @@ pub fn segment_editor(_theme: &iced::Theme, status: text_editor::Status) -> text
             radius: 5.0.into(),
             ..Border::default()
         },
-        icon: ThemeTokens::MUTED,
         placeholder: ThemeTokens::MUTED,
         value: ThemeTokens::TEXT,
         selection: Color {

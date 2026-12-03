@@ -310,7 +310,7 @@ impl TextRenderer {
         buffer.set_wrap(&mut self.fonts, Wrap::None);
         buffer.set_size(&mut self.fonts, Some(TEXT_W), Some(size * 1.4));
         let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
-        buffer.set_text(&mut self.fonts, content, attrs, Shaping::Advanced);
+        buffer.set_text(&mut self.fonts, content, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
         buffer.draw(&mut self.fonts, &mut self.glyphs, color, |x, y, w, h, c| {
             let (x, y) = (x as f32 + TEXT_X, y as f32 + top);

@@ -921,9 +921,9 @@ pub fn open_meeting(state: &mut AppState, id: &str) -> Task<Message> {
             move |path| Message::MeetingAudio(id, path.ok().flatten()),
         ));
     }
-    let scroll = iced::widget::scrollable::scroll_to(
+    let scroll = iced::widget::operation::scroll_to(
         state.review.list_id.clone(),
-        iced::widget::scrollable::AbsoluteOffset::default(),
+        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
     );
     tasks.push(scroll);
     if state.review.is_dirty() {

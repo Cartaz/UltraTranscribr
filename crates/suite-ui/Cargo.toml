@@ -1,0 +1,8 @@
+[package]
+name = "suite-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced.workspace = true

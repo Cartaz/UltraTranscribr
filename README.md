@@ -4,7 +4,7 @@ UltraTranscribr è un'applicazione desktop Linux local-first per trascrizione **
 
 La configurazione di riferimento è CachyOS/Arch Linux con GPU Intel e due runtime di accelerazione:
 
-- `whisper.cpp` compilato con **GGML SYCL / Level Zero** per Whisper;
+- `whisper.cpp` compilato con **GGML SYCL / Level Zero** (FP16) per Whisper;
 - **PyTorch XPU** per le Riunioni (Qwen, pyannote) e la separazione vocale Demucs, in processi Python separati che terminano a fine lavoro.
 
 La revisione offre **Lista compatta**, **Due colonne** e **Documento continuo**,
@@ -265,6 +265,8 @@ La compilazione richiede le librerie di sviluppo di PulseAudio (`libpulse`) e `l
 | `crates/ut-core` | regole pure: testo, tempi, allineamento interlocutori, export, impostazioni |
 | `crates/ut-infra` | audio PulseAudio/PipeWire, `whisper-server`, processi XPU, archivio, portali, controller dei flussi |
 | `crates/ut-ui` | interfaccia iced, vassoio, overlay della dettatura |
+| `crates/suite-ui` | stile grafico; copia di quello di `rust-suite-common`, che usa ancora iced 0.13 |
+| `vendor/softbuffer` | softbuffer 0.4.8 corretto: senza, l'interfaccia si ferma quando un'altra finestra la copre |
 | `core`, `config` | processo Python XPU delle Riunioni e di Demucs (`core/qwen_worker.py`) |
 
 Le schermate si rigenerano, con dati fittizi e cartelle isolate, con `cargo run --release --features capture -- --capture-ui CARTELLA --populated`.

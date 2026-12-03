@@ -1,7 +1,7 @@
 //! History and recovered audio.
 
 use iced::widget::{Column, button, column, container, row, scrollable, text};
-use iced::{Alignment, Border, Element, Length, Padding, Shadow};
+use iced::{Alignment, Border, Element, Length, Padding};
 use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, styles};
 use ut_core::languages::{language_name, model_name, source_name, status_name};
 use ut_core::models::session_title;
@@ -114,7 +114,7 @@ fn view_history_list_card(state: &AppState) -> Element<'_, Message> {
                     background: None,
                     text_color: ThemeTokens::TEXT,
                     border: Border::default(),
-                    shadow: Shadow::default(),
+                    ..button::Style::default()
                 });
 
             let kind = if is_sel {

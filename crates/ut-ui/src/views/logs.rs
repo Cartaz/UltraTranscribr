@@ -8,7 +8,8 @@ use crate::state::{AppState, Message};
 use crate::widgets::{COLOR_MUTED_DARK, FONT_MONO, card, card_head, help_text, neu_btn};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
-    let auto_scroll = checkbox("Auto-scroll", state.log_auto_scroll)
+    let auto_scroll = checkbox(state.log_auto_scroll)
+        .label("Auto-scroll")
         .on_toggle(Message::LogsAutoScroll)
         .text_size(12)
         .size(14);

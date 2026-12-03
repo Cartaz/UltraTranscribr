@@ -1,7 +1,7 @@
 //! Meetings: acquisition, queue, progress and recent meetings.
 
 use iced::widget::{Column, button, column, container, row, scrollable, text};
-use iced::{Alignment, Border, Element, Length, Padding, Shadow};
+use iced::{Alignment, Border, Element, Length, Padding};
 use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, styles};
 use ut_core::languages::{
     format_duration_hhmmss, language_name, meeting_languages, model_name, source_name, status_name,
@@ -384,7 +384,7 @@ fn view_recent_meetings(state: &AppState) -> Element<'_, Message> {
                 background: None,
                 text_color: ThemeTokens::TEXT,
                 border: Border::default(),
-                shadow: Shadow::default(),
+                ..button::Style::default()
             })
             .on_press(Message::MeetingSelect(m.id.clone()));
 
