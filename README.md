@@ -267,6 +267,7 @@ La compilazione richiede le librerie di sviluppo di PulseAudio (`libpulse`) e `l
 | `crates/ut-ui` | interfaccia iced, vassoio, overlay della dettatura |
 | `crates/suite-ui` | stile grafico; copia di quello di `rust-suite-common`, che usa ancora iced 0.13 |
 | `vendor/softbuffer` | softbuffer 0.4.8 corretto: senza, l'interfaccia si ferma quando un'altra finestra la copre |
+| `vendor/wayland-client` | wayland-client 0.31.15 corretto: senza, l'app si chiude quando scompare l'ultimo dispositivo di puntamento |
 | `core`, `config` | processo Python XPU delle Riunioni e di Demucs (`core/qwen_worker.py`) |
 
 Le schermate si rigenerano, con dati fittizi e cartelle isolate, con `cargo run --release --features capture -- --capture-ui CARTELLA --populated`.

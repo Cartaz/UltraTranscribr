@@ -9,7 +9,7 @@ pub mod player;
 pub mod review;
 pub mod settings;
 
-use iced::widget::{Column, Stack, column, container, opaque, row, svg, text};
+use iced::widget::{Column, Stack, column, container, opaque, row, space, svg, text};
 use iced::{Alignment, Background, Color, Element, Length, Padding, Shadow};
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
 use ut_core::constants::AppMeta;
@@ -28,21 +28,8 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
         NavView::Logs => logs::view(state),
     };
 
-    let mut content_col = Column::new()
-        .spacing(8)
-        .width(Length::Fill)
-        .height(Length::Fill);
-    if state.settings_dirty {
-        content_col = content_col.push(
-            text("Impostazioni modificate: salvale prima di avviare nuove trascrizioni.")
-                .size(12)
-                .color(ThemeTokens::ACCENT),
-        );
-    }
-    content_col = content_col.push(page);
-
     let main_layout = container(
-        row![sidebar, content_col]
+        row![sidebar, content(state.view, page, state.settings_dirty)]
             .spacing(24)
             .width(Length::Fill)
             .height(Length::Fill),
@@ -55,12 +42,11 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
         ..container::Style::default()
     });
 
-    let mut layers = Stack::new().push(main_layout);
-
-    if let Some(ref msg) = state.toast {
+    // Always a layer: a toast that expires must not rebuild the dialog above it.
+    let toast: Element<'_, Message> = if let Some(ref toast) = state.toast {
         let toast_box = neu_raised_strong(
             row![
-                text(msg.as_str())
+                text(toast.text.as_str())
                     .size(14)
                     .color(ThemeTokens::TEXT)
                     .width(Length::Fill),
@@ -74,7 +60,7 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
         .focused(true)
         .width(Length::Fixed(460.0));
 
-        let positioned = container(toast_box)
+        container(toast_box)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(iced::alignment::Horizontal::Right)
@@ -84,9 +70,12 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
                 right: 24.0,
                 bottom: 0.0,
                 left: 0.0,
-            });
-        layers = layers.push(positioned);
-    }
+            })
+            .into()
+    } else {
+        space().into()
+    };
+    let mut layers = Stack::new().push(main_layout).push(toast);
 
     if let Some((ref prompt, _)) = state.confirm {
         layers = layers.push(modal(
@@ -153,6 +142,36 @@ fn modal(content: Element<'_, Message>) -> Element<'_, Message> {
                 ..container::Style::default()
             }),
     )
+}
+
+fn content<'a>(
+    view: NavView,
+    page: Element<'a, Message>,
+    settings_dirty: bool,
+) -> Element<'a, Message> {
+    // Every page has its own place in the widget tree, or it would inherit the scroll position
+    // of another one.
+    let mut page = Some(page);
+    let pages = Column::with_children(NavView::ALL.map(|slot| {
+        page.take_if(|_| slot == view)
+            .unwrap_or_else(|| space().into())
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill);
+    // Below the page: a widget appearing before it would take its place in the tree, and the
+    // first character typed in the settings would cost the field its focus.
+    let mut content_col = column![pages]
+        .spacing(8)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if settings_dirty {
+        content_col = content_col.push(
+            text("Impostazioni modificate: salvale prima di avviare nuove trascrizioni.")
+                .size(12)
+                .color(ThemeTokens::ACCENT),
+        );
+    }
+    content_col.into()
 }
 
 fn view_sidebar(state: &AppState) -> Element<'_, Message> {
@@ -242,4 +261,43 @@ fn view_sidebar(state: &AppState) -> Element<'_, Message> {
         .width(Length::Fixed(210.0))
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::Renderer;
+    use iced::advanced::text::Renderer as TextRenderer;
+    use iced::advanced::widget::Tree;
+    use iced::widget::text_input;
+
+    use super::*;
+
+    type FieldState = text_input::State<<Renderer as TextRenderer>::Paragraph>;
+
+    fn page(view: NavView, settings_dirty: bool) -> Element<'static, Message> {
+        content(view, text_input("", "").into(), settings_dirty)
+    }
+
+    fn field(tree: &mut Tree, view: NavView) -> &mut FieldState {
+        let slot = NavView::ALL.iter().position(|v| *v == view).unwrap();
+        tree.children[0].children[slot].state.downcast_mut()
+    }
+
+    #[test]
+    fn the_first_change_to_the_settings_keeps_the_focus() {
+        let mut tree = Tree::new(page(NavView::Settings, false).as_widget());
+        field(&mut tree, NavView::Settings).focus();
+        tree.diff(page(NavView::Settings, true).as_widget());
+        assert!(field(&mut tree, NavView::Settings).is_focused());
+        tree.diff(page(NavView::Settings, false).as_widget());
+        assert!(field(&mut tree, NavView::Settings).is_focused());
+    }
+
+    #[test]
+    fn a_page_inherits_nothing_from_the_previous_one() {
+        let mut tree = Tree::new(page(NavView::Meeting, false).as_widget());
+        field(&mut tree, NavView::Meeting).focus();
+        tree.diff(page(NavView::Settings, false).as_widget());
+        assert!(!field(&mut tree, NavView::Settings).is_focused());
+    }
 }

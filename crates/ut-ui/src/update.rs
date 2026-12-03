@@ -92,7 +92,7 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Copy(text) => {
-            state.notify("Copiato negli appunti.");
+            state.notify_done("Copiato negli appunti.");
             iced::clipboard::write(text)
         }
         Message::AskConfirm(prompt, action) => {
@@ -442,7 +442,7 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                     Ok(_) => {
                         state.select_history(&id, &profile);
                         state.refresh_archive();
-                        state.notify("Sessione rinominata.");
+                        state.notify_done("Sessione rinominata.");
                     }
                     Err(e) => state.notify(e),
                 }
@@ -564,6 +564,7 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::Injector(event) => match event {
             InjectorEvent::Inserted(text) => {
+                state.dictation.inserted();
                 state.controller.dictation_text_inserted(&text);
                 Task::none()
             }
@@ -582,7 +583,7 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             InjectorEvent::Error(e) => {
                 state.controller.error(&format!("Inserimento testo: {e}"));
                 state.notify(e.clone());
-                state.dictation.show_error(&e)
+                state.dictation.insertion_failed(&e)
             }
         },
         Message::OverlayExpired(seq) => {
@@ -679,6 +680,7 @@ fn tick(state: &mut AppState) -> Task<Message> {
     {
         save_window_size(state);
     }
+    state.expire_toast(Instant::now());
     let notifications = ctrl.take_notifications();
     if !notifications.is_empty() {
         state.notify(notifications.join(" · "));
@@ -780,7 +782,7 @@ fn confirmed(state: &mut AppState, action: ConfirmAction) -> Task<Message> {
     };
     state.refresh_archive();
     match result {
-        Ok(message) => state.notify(message),
+        Ok(message) => state.notify_done(message),
         Err(e) => state.notify(e),
     }
     Task::none()
@@ -1113,7 +1115,7 @@ fn settings_saved(state: &mut AppState, old: &Settings, new: Settings) {
     state.settings_draft = new;
     state.settings_dirty = false;
     state.whisper_models = ctrl.list_whisper_models();
-    state.notify("Impostazioni salvate.");
+    state.notify_done("Impostazioni salvate.");
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Dictation as the desktop sees it: shortcut, overlay and text insertion.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::Task;
 use tokio::sync::mpsc::UnboundedSender;
@@ -16,6 +16,8 @@ use crate::dictation_overlay::{DictationOverlay, OverlayText};
 use crate::state::Message;
 
 const ERROR_VISIBLE: Duration = Duration::from_secs(4);
+/// A dictation started this soon after another one goes on with the same text.
+const CONTINUES_WITHIN: Duration = Duration::from_secs(10);
 
 pub struct DictationUi {
     pub hub: Option<Arc<PortalHub>>,
@@ -27,7 +29,11 @@ pub struct DictationUi {
     /// Tells an error message still on screen from the overlay of a newer dictation.
     overlay_seq: u64,
     insert_live: bool,
-    has_inserted: bool,
+    /// The next fragment follows text already dictated.
+    continues: bool,
+    inserted_at: Option<Instant>,
+    /// Text handed to the injector and not reported back yet.
+    inserting: bool,
 }
 
 impl DictationUi {
@@ -45,7 +51,9 @@ impl DictationUi {
             overlay: None,
             overlay_seq: 0,
             insert_live: false,
-            has_inserted: false,
+            continues: false,
+            inserted_at: None,
+            inserting: false,
         }
     }
 
@@ -113,7 +121,10 @@ impl DictationUi {
                     activation_mode(&settings),
                     &settings.dictation_insertion_mode,
                 ) == "live";
-                self.has_inserted = false;
+                self.continues = self.inserting
+                    || self
+                        .inserted_at
+                        .is_some_and(|at| at.elapsed() < CONTINUES_WITHIN);
                 if let Some(injector) = &self.injector {
                     injector.begin_session();
                 }
@@ -153,6 +164,19 @@ impl DictationUi {
         Task::none()
     }
 
+    pub fn inserted(&mut self) {
+        self.inserting = false;
+        self.inserted_at = Some(Instant::now());
+    }
+
+    /// The last text was not inserted: the next one does not follow it.
+    pub fn insertion_failed(&mut self, message: &str) -> Task<Message> {
+        self.inserting = false;
+        self.inserted_at = None;
+        self.continues = false;
+        self.show_error(message)
+    }
+
     pub fn show_error(&mut self, message: &str) -> Task<Message> {
         self.show(OverlayText::error(message));
         let seq = self.overlay_seq;
@@ -181,11 +205,12 @@ impl DictationUi {
     }
 
     fn insert(&mut self, text: &str) {
-        let Some(fragment) = fragment(text, self.has_inserted) else {
+        let Some(fragment) = fragment(text, self.continues) else {
             return;
         };
-        self.has_inserted = true;
+        self.continues = true;
         if let Some(injector) = &self.injector {
+            self.inserting = true;
             injector.insert(&fragment);
         }
     }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::widget::{self, svg};
 use iced::{Size, window};
@@ -31,6 +31,14 @@ use crate::review::{ReviewMsg, ReviewState};
 const MEETING_FALLBACK_LANGUAGE: &str = "it";
 pub const MAX_MEETING_SOURCES: usize = 8;
 pub const HISTORY_LIMIT: usize = 500;
+const TOAST_VISIBLE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub text: String,
+    /// Errors have no expiry.
+    pub expires: Option<Instant>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
@@ -40,6 +48,17 @@ pub enum NavView {
     History,
     Settings,
     Logs,
+}
+
+impl NavView {
+    pub const ALL: [Self; 6] = [
+        Self::Live,
+        Self::File,
+        Self::Meeting,
+        Self::History,
+        Self::Settings,
+        Self::Logs,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +393,7 @@ pub struct AppState {
     pub closing: bool,
     pub dictation: DictationUi,
 
-    pub toast: Option<String>,
+    pub toast: Option<Toast>,
     pub confirm: Option<(String, ConfirmAction)>,
 
     pub inventory: AudioInventory,
@@ -448,8 +467,25 @@ impl AppState {
         false
     }
 
+    /// Shows a message until it is closed.
     pub fn notify(&mut self, message: impl Into<String>) {
-        self.toast = Some(message.into());
+        self.toast = Some(Toast {
+            text: message.into(),
+            expires: None,
+        });
+    }
+
+    /// Confirms what the user just did: nothing is lost if the message goes unread.
+    pub fn notify_done(&mut self, message: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: message.into(),
+            expires: Some(Instant::now() + TOAST_VISIBLE),
+        });
+    }
+
+    pub fn expire_toast(&mut self, now: Instant) {
+        self.toast
+            .take_if(|toast| toast.expires.is_some_and(|at| now >= at));
     }
 
     pub fn report(&mut self, result: Result<(), String>) {
