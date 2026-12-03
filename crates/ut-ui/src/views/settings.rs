@@ -598,6 +598,8 @@ fn view_advanced_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
 fn view_save_card(state: &AppState, busy: bool) -> Element<'_, Message> {
     let status_msg = if busy {
         "Termina le attività in corso per salvare le impostazioni."
+    } else if state.settings_saving {
+        "Salvataggio in corso…"
     } else if state.settings_dirty {
         "Modifiche non salvate. Salva prima di avviare una trascrizione. Le modifiche valgono per i nuovi lavori."
     } else {
@@ -614,7 +616,8 @@ fn view_save_card(state: &AppState, busy: bool) -> Element<'_, Message> {
                     true,
                     false,
                     false,
-                    (!busy).then_some(Message::Settings(SettingsMsg::Save)),
+                    (!busy && !state.settings_saving)
+                        .then_some(Message::Settings(SettingsMsg::Save)),
                 )],
             ),
             help_text(status_msg),

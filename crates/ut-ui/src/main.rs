@@ -294,6 +294,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         settings_draft: settings,
         settings_inputs,
         settings_dirty: false,
+        settings_saving: false,
         whisper_models: controller.list_whisper_models(),
         model_operation: None,
         log_text: controller.log_buffer.format_all(),

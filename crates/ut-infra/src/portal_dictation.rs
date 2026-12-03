@@ -519,14 +519,13 @@ impl TextInjector {
             events,
             queue: VecDeque::new(),
             held_until: None,
-            generation: 0,
             prepare: false,
         };
         tokio::spawn(worker.run());
         Self { commands }
     }
 
-    /// Drops what is still queued from the previous dictation and asks for the permission early.
+    /// Asks for the permission early; what is still queued from the previous dictation is kept.
     pub fn begin_session(&self) {
         let _ = self.commands.send(InjectorCommand::BeginSession);
     }
@@ -574,7 +573,6 @@ struct InjectorWorker<T> {
     events: mpsc::UnboundedSender<InjectorEvent>,
     queue: VecDeque<String>,
     held_until: Option<Instant>,
-    generation: u64,
     prepare: bool,
 }
 
@@ -603,8 +601,6 @@ impl<T: PasteTarget> InjectorWorker<T> {
     fn apply(&mut self, command: InjectorCommand) {
         match command {
             InjectorCommand::BeginSession => {
-                self.generation += 1;
-                self.queue.clear();
                 self.prepare = true;
             }
             InjectorCommand::Held(true) => self.held_until = Some(Instant::now() + MAX_HOLD),
@@ -645,9 +641,8 @@ impl<T: PasteTarget> InjectorWorker<T> {
     }
 
     async fn insert(&mut self, text: String) {
-        let generation = self.generation;
         let result = match self.ensure_ready().await {
-            Ok(()) => self.paste(&text, generation).await,
+            Ok(()) => self.paste(&text).await,
             Err(e) => Err(e),
         };
         match result {
@@ -668,14 +663,14 @@ impl<T: PasteTarget> InjectorWorker<T> {
         }
     }
 
-    /// `false` when a new session made this fragment obsolete before it was sent.
-    async fn paste(&mut self, text: &str, generation: u64) -> Result<bool, String> {
+    /// `false` when the application is closing.
+    async fn paste(&mut self, text: &str) -> Result<bool, String> {
         self.target.set_clipboard(text).await?;
         tokio::time::sleep(Duration::from_millis(
             DictationDefaults::CLIPBOARD_SETTLE_MS,
         ))
         .await;
-        if !self.wait_released().await || generation != self.generation {
+        if !self.wait_released().await {
             return Ok(false);
         }
         let timeout = Duration::from_millis(DictationDefaults::PASTE_TIMEOUT_MS);
@@ -731,7 +726,6 @@ mod tests {
             events,
             queue: VecDeque::new(),
             held_until: None,
-            generation: 0,
             prepare: false,
         };
         tokio::spawn(worker.run());
@@ -758,7 +752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_session_drops_old_fragments() {
+    async fn a_new_session_keeps_the_text_not_typed_yet() {
         let target = Arc::new(Recorder::default());
         let (injector, mut events) = start(&target);
         injector.set_shortcut_held(true);
@@ -766,11 +760,13 @@ mod tests {
         injector.begin_session();
         injector.insert("nuovo");
         injector.set_shortcut_held(false);
-        assert_eq!(
-            events.recv().await,
-            Some(InjectorEvent::Inserted("nuovo".to_string()))
-        );
-        assert_eq!(*target.pasted.lock().unwrap(), ["nuovo"]);
+        for expected in ["vecchio", "nuovo"] {
+            assert_eq!(
+                events.recv().await,
+                Some(InjectorEvent::Inserted(expected.to_string()))
+            );
+        }
+        assert_eq!(*target.pasted.lock().unwrap(), ["vecchio", "nuovo"]);
     }
 
     #[tokio::test]

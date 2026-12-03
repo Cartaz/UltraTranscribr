@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
@@ -93,16 +94,33 @@ impl AppController {
         model: &str,
         cancel: CancellationToken,
     ) -> Result<PathBuf, String> {
-        {
-            let mut state = locked(&self.models);
-            if state.download.is_some() {
-                return Err("Attendi la fine del download del modello in corso.".to_string());
+        // Another activity may be downloading: its model is probably the one needed here.
+        let mut awaited = false;
+        loop {
+            {
+                let mut state = locked(&self.models);
+                match &state.download {
+                    Some(running) => awaited |= running.model == model,
+                    None => {
+                        if let Some(path) = self.whisper_models.cached_model_path(model) {
+                            return Ok(path);
+                        }
+                        if awaited {
+                            return Err("Download del modello non completato.".to_string());
+                        }
+                        state.download = Some(ModelOperation {
+                            model: model.to_string(),
+                            ..Default::default()
+                        });
+                        state.download_cancel = Some(cancel.clone());
+                        break;
+                    }
+                }
             }
-            state.download = Some(ModelOperation {
-                model: model.to_string(),
-                ..Default::default()
-            });
-            state.download_cancel = Some(cancel.clone());
+            tokio::select! {
+                () = cancel.cancelled() => return Err("Download annullato".to_string()),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
         }
         let result = self.fetch_model(model, &cancel).await;
         let mut state = locked(&self.models);

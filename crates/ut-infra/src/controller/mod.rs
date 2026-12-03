@@ -170,12 +170,6 @@ impl AppController {
     pub fn save_settings(&self, new_settings: Settings) -> Result<Settings, String> {
         let mut candidate = new_settings.validate().map_err(|e| e.0)?;
         let old = self.settings();
-        // Geometry is saved on its own as the window moves: never roll it back from a stale draft.
-        candidate.window_x = old.window_x;
-        candidate.window_y = old.window_y;
-        candidate.window_width = old.window_width;
-        candidate.window_height = old.window_height;
-
         let backend_changed = old.backend_restart_required(&candidate);
         if backend_changed {
             if self.active_live_count() > 0 || self.is_file_busy() || self.is_dictating() {
@@ -193,13 +187,22 @@ impl AppController {
             self.whisper.stop()?;
             self.whisper.reconfigure(candidate.clone())?;
         }
-        if let Err(e) = self.settings_store.save(&candidate) {
-            if backend_changed {
-                let _ = self.whisper.reconfigure(old);
+        {
+            let mut current = locked(&self.settings);
+            // Geometry is saved on its own as the window moves, also while the engine was
+            // stopping: never roll it back from a stale draft.
+            candidate.window_x = current.window_x;
+            candidate.window_y = current.window_y;
+            candidate.window_width = current.window_width;
+            candidate.window_height = current.window_height;
+            if let Err(e) = self.settings_store.save(&candidate) {
+                if backend_changed {
+                    let _ = self.whisper.reconfigure(old);
+                }
+                return Err(e);
             }
-            return Err(e);
+            *current = candidate.clone();
         }
-        *locked(&self.settings) = candidate.clone();
         if old.history_retention_days != candidate.history_retention_days
             || old.meeting_audio_retention_days != candidate.meeting_audio_retention_days
         {
@@ -210,16 +213,13 @@ impl AppController {
     }
 
     pub fn save_window_size(&self, width: u32, height: u32) {
-        let updated = {
-            let mut settings = locked(&self.settings);
-            if settings.window_width == width && settings.window_height == height {
-                return;
-            }
-            settings.window_width = width;
-            settings.window_height = height;
-            settings.clone()
-        };
-        if let Err(e) = self.settings_store.save(&updated) {
+        let mut settings = locked(&self.settings);
+        if settings.window_width == width && settings.window_height == height {
+            return;
+        }
+        settings.window_width = width;
+        settings.window_height = height;
+        if let Err(e) = self.settings_store.save(&settings) {
             tracing::warn!("Salvataggio dimensione finestra fallito: {e}");
         }
     }
@@ -426,7 +426,7 @@ impl AppController {
         self.abort_dictation();
         self.close_meeting_batch();
         self.cancel_file_batch();
-        self.stop_all_live(false);
+        self.close_all_live();
         self.shutdown_meeting();
         let deadline = Instant::now() + Duration::from_secs(10);
         while (self.active_live_count() > 0 || self.is_file_busy() || self.is_meeting_busy())

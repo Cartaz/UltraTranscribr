@@ -190,6 +190,7 @@ pub fn populate(state: &mut AppState) -> Option<String> {
         diarization_progress: 40,
         session_id: None,
         error: String::new(),
+        cancelled: false,
     }];
     Some(meeting)
 }

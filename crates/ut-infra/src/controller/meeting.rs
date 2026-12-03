@@ -349,12 +349,13 @@ impl AppController {
             operation: "full".to_string(),
             ..Default::default()
         };
+        // Held while opening: a source failing at once or a cancellation waits here instead of
+        // finding no tracks.
+        let mut tracks = locked(&run.tracks);
         if let Err(e) = self.claim_meeting(&run, runtime) {
             let _ = self.meetings.set_status(&id, "cancelled", true);
             return Err(e);
         }
-        // Held while opening: a source failing at once waits here instead of finding no tracks.
-        let mut tracks = locked(&run.tracks);
         for (index, spec) in sources.into_iter().enumerate() {
             match self.open_track(&run, index, spec) {
                 Ok(track) => tracks.push(track),
@@ -1239,6 +1240,42 @@ mod tests {
         }
         f.ctrl.finish_meeting_realtime().unwrap();
         assert!(!f.ctrl.take_notifications().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retention_never_touches_the_meeting_in_use() {
+        let f = fixture(vec![]).await;
+        let id = f
+            .ctrl
+            .meetings
+            .create(ASR_MODEL, "it", "file", "", "file", 0)
+            .unwrap();
+        let canonical = f.ctrl.paths.recordings_dir.join(format!("{id}.flac"));
+        let recorder =
+            MicrophoneRecorder::new(id.clone(), f.ctrl.paths.recordings_dir.clone(), 16_000);
+        recorder.write(&tone(1.0)).unwrap();
+        recorder.finalize().unwrap();
+        f.ctrl.store_canonical(&id, &canonical, json!([])).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&canonical)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        locked(&f.ctrl.settings).meeting_audio_retention_days = 30;
+        locked(&f.ctrl.meeting).active = Some(Arc::new(MeetingRun {
+            id: id.clone(),
+            language: "it".to_string(),
+            speakers: 0,
+            cancel: CancellationToken::new(),
+            tracks: Mutex::new(Vec::new()),
+        }));
+        f.ctrl.prune_archives();
+        assert!(canonical.is_file());
+        locked(&f.ctrl.meeting).active = None;
+        f.ctrl.prune_archives();
+        assert!(!canonical.is_file());
     }
 
     #[tokio::test]

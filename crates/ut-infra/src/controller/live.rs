@@ -301,19 +301,27 @@ impl AppController {
         std::thread::spawn(move || ctrl.close_live_inputs(&session));
     }
 
-    pub fn stop_all_live(&self, drain: bool) {
-        let sessions: Vec<_> = locked(&self.live)
+    pub fn stop_all_live(self: &Arc<Self>, drain: bool) {
+        for session in self.running_live() {
+            self.stop_live_session(&session.id, drain);
+        }
+    }
+
+    /// Shutdown: returns once every recording is stored.
+    pub(super) fn close_all_live(&self) {
+        for session in self.running_live() {
+            session.stopping.cancel();
+            session.abort.cancel();
+            self.close_live_inputs(&session);
+        }
+    }
+
+    fn running_live(&self) -> Vec<Arc<LiveSession>> {
+        locked(&self.live)
             .iter()
             .filter(|s| !s.is_terminal())
             .cloned()
-            .collect();
-        for session in sessions {
-            session.stopping.cancel();
-            if !drain {
-                session.abort.cancel();
-            }
-            self.close_live_inputs(&session);
-        }
+            .collect()
     }
 
     fn close_live_inputs(&self, session: &LiveSession) {

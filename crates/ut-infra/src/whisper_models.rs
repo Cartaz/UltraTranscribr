@@ -71,11 +71,16 @@ pub struct WhisperModelInfo {
 
 pub struct WhisperModelManager {
     models_dir: PathBuf,
+    /// One download at a time: two would write the same partial file.
+    fetching: tokio::sync::Mutex<()>,
 }
 
 impl WhisperModelManager {
     pub fn new(models_dir: PathBuf) -> Self {
-        Self { models_dir }
+        Self {
+            models_dir,
+            fetching: tokio::sync::Mutex::new(()),
+        }
     }
 
     fn asset(model: &str) -> Result<&'static ModelAsset, String> {
@@ -165,6 +170,13 @@ impl WhisperModelManager {
         let target = self.models_dir.join(asset.filename);
         if file_size(&target) == asset.bytes {
             return Ok(target);
+        }
+        let _fetching = tokio::select! {
+            guard = self.fetching.lock() => guard,
+            () = cancel.cancelled() => return Err("Download annullato".to_string()),
+        };
+        if file_size(&target) == asset.bytes {
+            return Ok(target); // Another caller fetched it.
         }
         fs::create_dir_all(&self.models_dir).map_err(|e| e.to_string())?;
         let url = format!(

@@ -149,7 +149,17 @@ impl AppController {
                 Err(e) => tracing::warn!("Conservazione: {e}"),
             }
         }
-        let audio = self.meetings.prune_audio(cfg.meeting_audio_retention_days);
+        let mut audio = 0;
+        for id in self
+            .meetings
+            .expired_audio(cfg.meeting_audio_retention_days)
+        {
+            match self.delete_meeting_audio(&id) {
+                Ok(true) => audio += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("Conservazione: {e}"),
+            }
+        }
         if removed > 0 || audio > 0 {
             self.info(&format!(
                 "Conservazione: eliminate {removed} sessioni e {audio} registrazioni di riunioni"

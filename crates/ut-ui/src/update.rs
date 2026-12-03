@@ -992,6 +992,16 @@ fn player(state: &mut AppState, target: PlayerTarget, message: PlayerMsg) {
 
 fn settings(state: &mut AppState, message: SettingsMsg) -> Task<Message> {
     match message {
+        // Saving replaces the fields with what was stored: changes made now would be lost.
+        SettingsMsg::ResetSection(_)
+        | SettingsMsg::Text(..)
+        | SettingsMsg::Choice(..)
+        | SettingsMsg::Toggle(..)
+        | SettingsMsg::Save
+            if state.settings_saving =>
+        {
+            return Task::none();
+        }
         SettingsMsg::SetAdvanced(advanced) => {
             state.settings_advanced = advanced;
             return Task::none();
@@ -1023,6 +1033,7 @@ fn settings(state: &mut AppState, message: SettingsMsg) -> Task<Message> {
                 return Task::none();
             }
             // Saving may stop the engine: keep the window responsive.
+            state.settings_saving = true;
             let ctrl = Arc::clone(&state.controller);
             return background(
                 move || {
@@ -1033,10 +1044,12 @@ fn settings(state: &mut AppState, message: SettingsMsg) -> Task<Message> {
             );
         }
         SettingsMsg::Saved(Ok(saved)) => {
+            state.settings_saving = false;
             settings_saved(state, &saved.0, saved.1);
             return Task::none();
         }
         SettingsMsg::Saved(Err(e)) => {
+            state.settings_saving = false;
             state.notify(e);
             return Task::none();
         }

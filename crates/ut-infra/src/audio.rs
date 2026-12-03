@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use libpulse_binding::callbacks::ListResult;
+use libpulse_binding::context::introspect::Introspector;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
 use libpulse_binding::def::BufferAttr;
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
@@ -249,67 +250,82 @@ pub fn cleanup_stale_routes(state_path: &Path) -> usize {
         .and_then(|v| v.get("routes").and_then(Value::as_array).cloned())
         .unwrap_or_default();
 
-    let unloaded = with_pulse_context(|ml, ctx| {
-        let mut intro = ctx.introspect();
-        let inv_default = Arc::new(Mutex::new(String::new()));
-        {
-            let d = Arc::clone(&inv_default);
-            let op = intro.get_server_info(move |info| {
-                if let Some(s) = &info.default_sink_name {
-                    *d.lock().unwrap() = s.to_string();
-                }
-            });
-            drive_op(ml, op);
+    let cleaned = query_audio_inventory().and_then(|inventory| {
+        let moves = stale_route_moves(&saved_routes, &inventory);
+        with_pulse_context(|ml, ctx| {
+            let mut intro = ctx.introspect();
+            for (stream_id, target) in &moves {
+                let op = intro.move_sink_input_by_name(*stream_id, target, None);
+                drive_op(ml, op);
+            }
+            unload_stale_sinks(ml, &mut intro)
+        })
+    });
+    match cleaned {
+        Ok(count) => {
+            let _ = fs::remove_file(state_path);
+            count
         }
-        let default_sink = inv_default.lock().unwrap().clone();
+        // The state stays for the next start.
+        Err(e) => {
+            tracing::warn!("Pulizia delle sorgenti isolate non riuscita: {e}");
+            0
+        }
+    }
+}
 
-        // Restore any sink-inputs still pointing at stale virtual sinks
-        for route in &saved_routes {
-            if let Some(orig_map) = route.get("original_sinks").and_then(Value::as_object) {
-                for (raw_id, target_val) in orig_map {
-                    if let Ok(stream_id) = raw_id.parse::<u32>() {
-                        let target = target_val
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&default_sink);
-                        if !target.is_empty() {
-                            let op = intro.move_sink_input_by_name(stream_id, target, None);
-                            drive_op(ml, op);
-                        }
-                    }
-                }
+/// Streams still on one of our sinks, with the output to give back. A saved id may meanwhile
+/// belong to another application.
+fn stale_route_moves(routes: &[Value], inventory: &AudioInventory) -> Vec<(u32, String)> {
+    let mut moves = Vec::new();
+    for route in routes {
+        let sink = route.get("sink_name").and_then(Value::as_str);
+        let originals = route.get("original_sinks").and_then(Value::as_object);
+        for (raw_id, target) in originals.into_iter().flatten() {
+            let Some(stream) = inventory
+                .streams
+                .iter()
+                .find(|s| raw_id.parse() == Ok(s.id) && Some(s.sink_name.as_str()) == sink)
+            else {
+                continue;
+            };
+            let target = target
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&inventory.default_sink);
+            if !target.is_empty() {
+                moves.push((stream.id, target.to_string()));
             }
         }
+    }
+    moves
+}
 
-        // Unload every module-null-sink whose args reference `ultratranscribr_capture_`
-        let stale_modules = Arc::new(Mutex::new(Vec::<u32>::new()));
-        {
-            let sm = Arc::clone(&stale_modules);
-            let op = intro.get_module_info_list(move |res| {
-                if let ListResult::Item(m) = res {
-                    let name = m.name.as_deref().unwrap_or("");
-                    let args = m.argument.as_deref().unwrap_or("");
-                    if name == "module-null-sink" && args.contains(ROUTE_PREFIX) {
-                        sm.lock().unwrap().push(m.index);
-                    }
+/// Unloads every module-null-sink whose arguments name one of our routes.
+fn unload_stale_sinks(ml: &mut Mainloop, intro: &mut Introspector) -> Result<usize, String> {
+    let stale_modules = Arc::new(Mutex::new(Vec::<u32>::new()));
+    {
+        let sm = Arc::clone(&stale_modules);
+        let op = intro.get_module_info_list(move |res| {
+            if let ListResult::Item(m) = res {
+                let name = m.name.as_deref().unwrap_or("");
+                let args = m.argument.as_deref().unwrap_or("");
+                if name == "module-null-sink" && args.contains(ROUTE_PREFIX) {
+                    sm.lock().unwrap().push(m.index);
                 }
-            });
-            drive_op(ml, op);
-        }
+            }
+        });
+        drive_op(ml, op);
+    }
 
-        let ids = stale_modules.lock().unwrap().clone();
-        let mut count = 0usize;
-        for id in ids {
-            let op = intro.unload_module(id, |_| {});
-            drive_op(ml, op);
-            count += 1;
-        }
-        Ok(count)
-    })
-    .unwrap_or(0);
-
-    let _ = fs::remove_file(state_path);
-    unloaded
+    let ids = stale_modules.lock().unwrap().clone();
+    let mut count = 0usize;
+    for id in ids {
+        let op = intro.unload_module(id, |_| {});
+        drive_op(ml, op);
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Active isolated stream route lease (moves one app stream into a dedicated null-sink monitor).
@@ -584,6 +600,23 @@ pub fn resolve_source(
     Ok(None)
 }
 
+/// Measures the time lost between a dropped stream and its successor.
+#[derive(Default)]
+struct CaptureClock {
+    last: Option<Instant>,
+    interrupted: bool,
+}
+
+impl CaptureClock {
+    fn block_received(&mut self, now: Instant, block: Duration) -> Duration {
+        let resumed = std::mem::take(&mut self.interrupted);
+        match self.last.replace(now) {
+            Some(last) if resumed => (now - last).saturating_sub(block),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
 /// Captures mono `f32` PCM directly from a named PulseAudio/PipeWire source (default source when
 /// `None`), resampling to `target_sr`. A dropped stream is reopened a bounded number of times;
 /// `on_fatal` fires only when every attempt failed.
@@ -625,6 +658,7 @@ impl PulseCaptureHandle {
                     fragsize: byte_buf.len() as u32,
                 };
                 let mut attempt = 0usize;
+                let mut clock = CaptureClock::default();
                 while !stop_t.load(Ordering::Relaxed) {
                     let opened = Instant::now();
                     let mut live = false;
@@ -653,6 +687,19 @@ impl PulseCaptureHandle {
                                     failure = Some(format!("lettura audio interrotta: {e}"));
                                     break;
                                 }
+                                let lost = clock.block_received(
+                                    Instant::now(),
+                                    Duration::from_secs_f64(
+                                        block_samples as f64 / capture_sr as f64,
+                                    ),
+                                );
+                                // Silence for the lost time keeps the tracks of a meeting in step.
+                                let mut missing = (lost.as_secs_f64() * target_sr as f64) as usize;
+                                while missing > 0 {
+                                    let n = missing.min(target_sr as usize);
+                                    on_samples(&vec![0.0; n]);
+                                    missing -= n;
+                                }
                                 let (chunks, _) = byte_buf.as_chunks::<4>();
                                 let raw: Vec<f32> =
                                     chunks.iter().map(|&b| f32::from_le_bytes(b)).collect();
@@ -665,6 +712,7 @@ impl PulseCaptureHandle {
                             if !tail.is_empty() {
                                 on_samples(&tail);
                             }
+                            clock.interrupted = true;
                             match failure {
                                 Some(e) => e,
                                 None => return,
@@ -726,6 +774,61 @@ impl Drop for PulseCaptureHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_streams_still_on_our_sink_are_given_back() {
+        let stream = |id, sink: &str| PlaybackStream {
+            id,
+            sink_index: 0,
+            sink_name: sink.to_string(),
+            application_name: String::new(),
+            media_name: String::new(),
+            process_id: None,
+            process_binary: String::new(),
+            node_name: String::new(),
+            corked: false,
+        };
+        let inventory = AudioInventory {
+            default_sink: "cuffie".into(),
+            streams: vec![
+                stream(57, "cuffie"),
+                stream(58, "route"),
+                stream(59, "route"),
+            ],
+            ..Default::default()
+        };
+        let routes = [serde_json::json!({
+            "sink_name": "route",
+            "original_sinks": {"57": "hdmi", "58": "hdmi", "59": "", "60": "hdmi"},
+        })];
+        assert_eq!(
+            stale_route_moves(&routes, &inventory),
+            [(58, "hdmi".to_string()), (59, "cuffie".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_time_lost_in_a_reconnection_is_measured() {
+        let (start, block) = (Instant::now(), Duration::from_millis(64));
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut clock = CaptureClock::default();
+        assert!(clock.block_received(at(64), block).is_zero());
+        assert!(
+            clock.block_received(at(5000), block).is_zero(),
+            "a late read loses nothing"
+        );
+        clock.interrupted = true;
+        assert_eq!(
+            clock.block_received(at(11_064), block),
+            Duration::from_secs(6)
+        );
+        assert!(clock.block_received(at(11_128), block).is_zero());
+        let mut failed_first = CaptureClock {
+            last: None,
+            interrupted: true,
+        };
+        assert!(failed_first.block_received(at(0), block).is_zero());
+    }
 
     #[test]
     fn route_state_keeps_other_leases() {

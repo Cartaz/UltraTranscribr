@@ -89,14 +89,11 @@ impl IntelArcGpuGuard {
             .map_err(|_| GpuGuardError::Busy)
     }
 
-    pub fn acquire_for_xpu_worker(
-        &self,
-        available_ram: Option<u64>,
-    ) -> Result<OwnedMutexGuard<()>, GpuGuardError> {
+    /// The caller checks the memory once Whisper is unloaded.
+    pub fn acquire_for_xpu_worker(&self) -> Result<OwnedMutexGuard<()>, GpuGuardError> {
         if self.is_child_stuck() {
             return Err(GpuGuardError::MeetingEngineStillRunning);
         }
-        check_available_ram(available_ram)?;
         self.lock
             .clone()
             .try_lock_owned()
@@ -118,16 +115,11 @@ mod tests {
 
     #[test]
     fn low_memory_refuses_the_worker() {
-        let guard = IntelArcGpuGuard::new();
         assert!(matches!(
-            guard.acquire_for_xpu_worker(Some(MIN_AVAILABLE_RAM_BYTES - 1)),
+            check_available_ram(Some(MIN_AVAILABLE_RAM_BYTES - 1)),
             Err(GpuGuardError::InsufficientRam { .. })
         ));
-        assert!(
-            guard
-                .acquire_for_xpu_worker(Some(MIN_AVAILABLE_RAM_BYTES))
-                .is_ok()
-        );
+        assert!(check_available_ram(Some(MIN_AVAILABLE_RAM_BYTES)).is_ok());
     }
 
     #[tokio::test]

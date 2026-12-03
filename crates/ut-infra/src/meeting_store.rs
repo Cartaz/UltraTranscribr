@@ -766,15 +766,16 @@ impl MeetingStore {
         self.history.delete_session(session_id)
     }
 
-    pub fn prune_audio(&self, retention_days: u32) -> usize {
+    /// Meetings whose audio is older than the retention.
+    pub fn expired_audio(&self, retention_days: u32) -> Vec<String> {
         if retention_days == 0 || !self.root.is_dir() {
-            return 0;
+            return Vec::new();
         }
         let cutoff = Timestamp::now() - SignedDuration::from_hours((retention_days as i64) * 24);
         let Ok(entries) = fs::read_dir(&self.root) else {
-            return 0;
+            return Vec::new();
         };
-        let mut deleted_sessions = 0usize;
+        let mut expired = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
@@ -802,11 +803,9 @@ impl MeetingStore {
             if newest.is_none_or(|t| t >= cutoff) {
                 continue;
             }
-            if self.delete_audio(sid).unwrap_or(false) {
-                deleted_sessions += 1;
-            }
+            expired.push(sid.to_string());
         }
-        deleted_sessions
+        expired
     }
 
     fn commit_review(

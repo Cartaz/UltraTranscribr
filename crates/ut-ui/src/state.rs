@@ -413,6 +413,7 @@ pub struct AppState {
     pub settings_draft: Settings,
     pub settings_inputs: SettingInputs,
     pub settings_dirty: bool,
+    pub settings_saving: bool,
     pub whisper_models: Vec<WhisperModelInfo>,
     pub model_operation: Option<ModelOperation>,
 

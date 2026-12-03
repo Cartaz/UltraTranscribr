@@ -28,6 +28,8 @@ pub struct MeetingBatchJob {
     pub diarization_progress: u32,
     pub session_id: Option<String>,
     pub error: String,
+    /// Asked while the meeting was not claimed yet.
+    pub cancelled: bool,
 }
 
 impl MeetingBatchJob {
@@ -90,6 +92,7 @@ impl AppController {
                 diarization_progress: 0,
                 session_id: None,
                 error: String::new(),
+                cancelled: false,
             });
         }
         let status = self.refresh_qwen_status();
@@ -139,7 +142,14 @@ impl AppController {
                 match self.begin_file_meeting(&job.path, &job.language, job.num_speakers) {
                     Ok(run) => {
                         let session_id = run.id.clone();
-                        self.update_batch_job(&job.id, |j| j.session_id = Some(session_id));
+                        let mut cancelled = false;
+                        self.update_batch_job(&job.id, |j| {
+                            j.session_id = Some(session_id);
+                            cancelled = j.cancelled;
+                        });
+                        if cancelled {
+                            self.cancel_meeting();
+                        }
                         self.run_file_meeting(run, job.path.clone()).await;
                         let runtime = self.meeting_runtime_snapshot();
                         match runtime.status.as_str() {
@@ -178,6 +188,7 @@ impl AppController {
             if job.status == "queued" {
                 job.status = "cancelled".to_string();
             }
+            job.cancelled = true;
             job.is_active()
         };
         if active {
@@ -188,7 +199,12 @@ impl AppController {
     /// Cancels the job in progress and everything queued.
     pub fn cancel_meeting_batch(self: &Arc<Self>) {
         self.close_meeting_batch();
-        if locked(&self.meeting_batch).iter().any(|j| j.is_active()) {
+        let active = locked(&self.meeting_batch)
+            .iter_mut()
+            .filter(|j| j.is_active())
+            .map(|j| j.cancelled = true)
+            .count();
+        if active > 0 {
             self.cancel_meeting();
         }
     }

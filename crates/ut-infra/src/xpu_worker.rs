@@ -160,9 +160,7 @@ pub fn acquire_engine(
     whisper: &WhisperBackend,
     guard: &IntelArcGpuGuard,
 ) -> Result<OwnedMutexGuard<()>, String> {
-    let lease = guard
-        .acquire_for_xpu_worker(read_mem_available_bytes())
-        .map_err(|e| e.to_string())?;
+    let lease = guard.acquire_for_xpu_worker().map_err(|e| e.to_string())?;
     if whisper.active_users() > 0 {
         return Err(
             "Whisper è in uso da un'altra trascrizione o dalla dettatura: terminala e riprova."
@@ -170,6 +168,8 @@ pub fn acquire_engine(
         );
     }
     whisper.stop()?;
+    // Only now: an idle Whisper holds gigabytes.
+    check_available_ram(read_mem_available_bytes()).map_err(|e| e.to_string())?;
     Ok(lease)
 }
 
