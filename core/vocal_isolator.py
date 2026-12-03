@@ -1,82 +1,63 @@
-"""Vocal isolation through Demucs on the shared Intel XPU runtime.
+"""Vocal isolation with demucs-infer on the shared Intel XPU runtime.
 
-There is one supported inference path: ``demucs-infer`` + PyTorch XPU. Missing
-packages or GPU/runtime failures are fatal for an explicitly requested vocal
-isolation; UltraTranscribr never falls back silently to CPU or to the original
-mixed track.
+Missing packages or GPU failures are fatal: there is no silent fallback to the
+CPU or to the original mixed track.
 """
 from __future__ import annotations
 
-import importlib.util
-import logging
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 from core.torch_xpu import get_torch_xpu_device
 
-logger = logging.getLogger(__name__)
-
-
-def is_demucs_available() -> bool:
-    """Require the single supported Demucs package.
-
-    The historical boolean API is retained for the existing file worker, but a
-    missing mandatory runtime is now an error instead of a signal to fall back
-    to the original mixed audio.
-    """
-    if importlib.util.find_spec("demucs_infer") is None:
-        raise RuntimeError("demucs-infer non installato; esegui ./install.sh")
-    return True
-
 
 def isolate_vocals(
-    input_path: str,
+    input_path: Path,
+    output_dir: Path,
+    progress: Callable[[int], None],
     model_name: str = "htdemucs",
-    device: str = "xpu",
-    stop_event: Optional[object] = None,
-    progress_callback: Optional[Callable[[int], None]] = None,
-) -> str:
-    """Extract the vocal stem on Intel XPU and return its temporary WAV path."""
-    is_demucs_available()
-    # Device selection is no longer a caller concern. Keep the argument only
-    # for compatibility with the current worker API and always use shared XPU.
-    if str(device).lower() != "xpu":
-        logger.debug("Ignoro device Demucs legacy %r: XPU è obbligatorio", device)
+) -> Path:
+    """Write the vocal stem of ``input_path`` into ``output_dir`` and return its path."""
+    import soundfile as sf
+    import torch
 
-    input_file = Path(input_path)
-    if not input_file.is_file():
-        raise FileNotFoundError(f"File non trovato: {input_path}")
-
-    xpu_device = get_torch_xpu_device()
-    logger.info(
-        "Isolamento vocale Demucs — modello: %s, device: %s",
-        model_name,
-        xpu_device,
-    )
-    if progress_callback:
-        progress_callback(0)
-
-    from core.vocal_isolator_io import isolate_vocals_xpu
-
-    return isolate_vocals_xpu(
-        str(input_file),
-        model_name,
-        xpu_device,
-        stop_event,
-        progress_callback,
-    )
-
-
-def cleanup_vocals(vocal_path: Optional[str]) -> None:
-    """Remove the temporary vocal stem and its private directory."""
-    if not vocal_path:
-        return
     try:
-        path = Path(vocal_path)
-        if path.exists():
-            path.unlink()
-        parent = path.parent
-        if parent.exists() and not any(parent.iterdir()):
-            parent.rmdir()
-    except OSError as exc:
-        logger.warning("Impossibile rimuovere il file vocale temporaneo: %s", exc)
+        from demucs_infer import apply as demucs_apply
+        from demucs_infer import pretrained as demucs_pretrained
+        from demucs_infer.audio import convert_audio
+    except ImportError as exc:
+        raise RuntimeError("demucs-infer non installato; esegui ./install.sh") from exc
+
+    device = get_torch_xpu_device()
+    progress(2)
+    model = demucs_pretrained.get_model(model_name)
+    model.to(device)
+    model.eval()
+
+    samples, sample_rate = sf.read(str(input_path), always_2d=True, dtype="float32")
+    if samples.size == 0:
+        raise RuntimeError("file audio vuoto")
+    wav = convert_audio(
+        torch.from_numpy(samples.T.copy()),
+        int(sample_rate),
+        int(model.samplerate),
+        int(model.audio_channels),
+    )
+    ref = wav.mean(0)
+    mean = ref.mean()
+    std = ref.std().clamp_min(1e-8)
+    progress(5)
+    try:
+        with torch.inference_mode():
+            sources = demucs_apply.apply_model(
+                model, ((wav - mean) / std)[None], device=device, progress=False
+            )
+    except Exception as exc:
+        raise RuntimeError(f"inferenza Demucs XPU fallita: {exc}") from exc
+    if "vocals" not in model.sources:
+        raise RuntimeError("il modello Demucs non espone lo stem vocals")
+
+    vocals = sources[0, model.sources.index("vocals")] * std + mean
+    output = output_dir / "vocals.wav"
+    sf.write(str(output), vocals.detach().cpu().numpy().T, int(model.samplerate))
+    return output

@@ -1,18 +1,9 @@
-"""Timestamp-preserving transcript export helpers."""
+"""Validation and ordering of timed transcript segments."""
 
 from __future__ import annotations
 
 import math
 from typing import Any, Iterable
-
-
-def _timestamp(seconds: float) -> str:
-    total_ms = max(0, int(round(float(seconds) * 1000.0)))
-    hours, remainder = divmod(total_ms, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    secs, millis = divmod(remainder, 1000)
-    separator = ","
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}{separator}{millis:03d}"
 
 
 def _normalize_words(
@@ -99,34 +90,3 @@ def normalize_segments(segments: Iterable[dict[str, Any]]) -> list[dict[str, Any
         result.append(item)
     result.sort(key=lambda item: item["start"])
     return result
-
-
-def render_srt(segments: Iterable[dict[str, Any]]) -> str:
-    normalized = normalize_segments(segments)
-    blocks: list[str] = []
-    for index, segment in enumerate(normalized, start=1):
-        blocks.append(
-            f"{index}\n"
-            f"{_timestamp(segment['start'])} --> "
-            f"{_timestamp(segment['end'])}\n"
-            f"{segment['text']}"
-        )
-    return "\n\n".join(blocks) + ("\n" if blocks else "")
-
-
-def render_export(
-    *,
-    text: str,
-    segments: Iterable[dict[str, Any]],
-    format_name: str,
-) -> str:
-    fmt = str(format_name or "txt").strip().lower().lstrip(".")
-    if fmt == "txt":
-        value = str(text or "")
-        return value + ("\n" if value and not value.endswith("\n") else "")
-    normalized = normalize_segments(segments)
-    if not normalized:
-        raise ValueError("La sessione non contiene segmenti temporizzati")
-    if fmt == "srt":
-        return render_srt(normalized)
-    raise ValueError(f"formato export non supportato: {format_name}")

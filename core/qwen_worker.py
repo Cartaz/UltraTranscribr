@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
-import math
 import os
 import subprocess
 import time
@@ -107,127 +105,24 @@ def run_stage(
             },
         )
     elif stage == "asr":
-        from config.constants import ProcessDefaults
-        from config.settings import Settings
-        from core.qwen_asr import QwenASRBackend, verify_decode_coverage
-        from core.file_transcriber import FileTranscriberThread
+        from core.meeting_asr import MeetingTranscriber
+        from core.qwen_asr import QwenASRBackend
 
-        ProcessDefaults.FILE_SEGMENT_LENGTH_S = 30
-        ProcessDefaults.FILE_OVERLAP_DURATION_S = 0
         backend = QwenASRBackend(models.path("qwen-asr"), Event())
-        rows, quality, chunks, requests, errors = [], [], [], [], []
-        original_request = backend.transcribe_audio
-
-        def transcribe(audio_data, **kwargs):
-            response = original_request(audio_data, **kwargs)
-            with wave.open(io.BytesIO(audio_data), "rb") as stream:
-                pcm = stream.readframes(stream.getnframes())
-            attempts = response.get("decoder_attempts")
-            verify_decode_coverage(pcm, attempts)
-            requests.append(
-                {
-                    "pcm_sha256": hashlib.sha256(pcm).hexdigest(),
-                    "frames": len(pcm) // 2,
-                    "decoder_attempts": attempts,
-                    "recovered_from_token_limit": bool(
-                        response.get("recovered_from_token_limit")
-                    ),
-                }
-            )
-            return response
-
-        backend.transcribe_audio = transcribe
-
-        class TracedWorker(FileTranscriberThread):
-            def _request_checked_chunk(self, pcm16, prompt, offset_s):
-                entry = {
-                    "start_s": offset_s,
-                    "end_s": offset_s + len(pcm16) / 32000,
-                    "pcm_sha256": hashlib.sha256(pcm16).hexdigest(),
-                    "completed": False,
-                }
-                chunks.append(entry)
-                try:
-                    response = super()._request_checked_chunk(pcm16, prompt, offset_s)
-                except RuntimeError as exc:
-                    raise RuntimeError(
-                        f"Blocco riunione {entry['start_s']:.2f}–{entry['end_s']:.2f} s: {exc}"
-                    ) from exc
-                entry["completed"] = True
-                return response
-
-        def event(name, payload):
-            if name == "file_transcriber_segments":
-                rows.extend(payload)
-            elif name == "file_transcriber_quality":
-                quality.extend(payload)
-            elif name == "file_transcriber_progress":
-                progress(int(payload))
-            elif name == "file_transcriber_error":
-                errors.append(str(payload))
-
+        transcriber = MeetingTranscriber(backend, language, progress)
         try:
             backend.start()
-            worker = TracedWorker(
-                str(audio),
-                backend,
-                Settings(language=language, vad_filter=False),
-                language=language,
-                event_sink=event,
-            )
-            worker.run()
-            if worker._terminal_state != "completed":
-                raise RuntimeError(
-                    errors[-1] if errors
-                    else "La trascrizione della riunione non è stata completata."
-                )
-            provenance = load(work / "provenance.json")
-            if not chunks or not all(chunk["completed"] for chunk in chunks):
-                raise RuntimeError("La trascrizione della riunione ha perso un blocco audio.")
-            if round(chunks[-1]["end_s"] * 16000) != provenance["frames"]:
-                raise RuntimeError(
-                    "La trascrizione della riunione non copre la fine dell'audio."
-                )
-            if len(chunks) != math.ceil(provenance["frames"] / 480000) or any(
-                round(chunk["start_s"] * 16000) != index * 480000
-                for index, chunk in enumerate(chunks)
-            ):
-                raise RuntimeError("La trascrizione della riunione ha perso un tratto audio.")
-            if not {chunk["pcm_sha256"] for chunk in chunks} <= {
-                call["pcm_sha256"] for call in requests
-            }:
-                raise RuntimeError(
-                    "Un blocco della riunione non è stato inviato al riconoscitore."
-                )
-            save(work / "asr.json", rows)
-            save(work / "quality.json", quality)
-            save(work / "chunks.json", chunks)
-            save(work / "requests.json", requests)
-            save(
-                work / "asr-audit.json",
-                {
-                    "complete_audio_coverage": True,
-                    "chunks": len(chunks),
-                    "requests": len(requests),
-                    "recovered_requests": sum(
-                        bool(call["recovered_from_token_limit"]) for call in requests
-                    ),
-                    "token_limit_attempts": sum(
-                        attempt["status"] == "token_limit"
-                        for call in requests
-                        for attempt in call["decoder_attempts"]
-                    ),
-                    "completed_decode_windows": sum(
-                        attempt["status"] == "completed"
-                        for call in requests
-                        for attempt in call["decoder_attempts"]
-                    ),
-                    "chunk_spans": chunks,
-                    "request_pcm_hashes": requests,
-                },
-            )
+            transcriber.run(audio)
         finally:
             backend.stop()
+        frames = load(work / "provenance.json")["frames"]
+        if round(transcriber.chunks[-1]["end_s"] * 16000) != frames:
+            raise RuntimeError("La trascrizione della riunione non copre la fine dell'audio.")
+        save(work / "asr.json", transcriber.segments)
+        save(work / "quality.json", transcriber.quality)
+        save(work / "chunks.json", transcriber.chunks)
+        save(work / "requests.json", transcriber.requests)
+        save(work / "asr-audit.json", transcriber.audit())
     elif stage in {"ctc", "qwen"}:
         from core.qwen_alignment import align_ctc_rows, align_qwen_rows
 
@@ -294,7 +189,7 @@ def run_stage(
         model_hashes = models.verify(names=["community3"])
         diarizer = SpeakerDiarizer(DiarizationModelManager(expected_root))
         try:
-            pipeline = diarizer._get_pipeline()
+            pipeline = diarizer.load_pipeline()
             configuration = models.manifest["diarization"]
             pipeline._segmentation.duration = configuration["acoustic_window"][
                 "duration_s"
@@ -302,7 +197,7 @@ def run_stage(
             pipeline._segmentation.step = configuration["acoustic_window"]["step_s"]
             pipeline.instantiate(configuration["parameters"])
             output = diarizer.run(
-                audio, num_speakers=speakers if speakers > 0 else -1, progress=progress
+                pipeline, audio, num_speakers=speakers, progress=progress
             )
             save(
                 work / "diarization.json",
@@ -324,12 +219,7 @@ def run_stage(
     elif stage == "demucs":
         from core.vocal_isolator import isolate_vocals
 
-        vocal_path = isolate_vocals(
-            str(source),
-            model_name="htdemucs",
-            device="xpu",
-            progress_callback=progress,
-        )
+        vocal_path = isolate_vocals(source, work, progress)
         save(work / "demucs.json", {"vocal_path": str(vocal_path)})
     elif stage == "diar_legacy":
         from core.speaker_diarization import (
@@ -342,7 +232,10 @@ def run_stage(
         diarizer = SpeakerDiarizer(manager)
         try:
             output = diarizer.run(
-                source, num_speakers=speakers if speakers > 0 else -1, progress=progress
+                diarizer.load_pipeline(),
+                source,
+                num_speakers=speakers,
+                progress=progress,
             )
             save(
                 work / "diarization.json",
@@ -382,9 +275,10 @@ def main():
     parser.add_argument("--language", default="en")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
-    os.environ["HF_HUB_OFFLINE"] = "0" if args.stage == "download" else "1"
+    # Only these stages may fetch model files.
+    online = args.stage in {"download", "diar_legacy"}
+    os.environ["HF_HUB_OFFLINE"] = "0" if online else "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    os.environ["ULTRATRANSCRIBR_EXPERIMENTAL_BOUNDARY_RECOVERY"] = "0"
     started = time.monotonic()
     try:
         run_stage(
