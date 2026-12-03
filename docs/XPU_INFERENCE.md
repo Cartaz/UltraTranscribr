@@ -18,4 +18,4 @@ Questa scelta mantiene un solo comportamento operativo supportato e rende diagno
 
 ## Validazione fisica
 
-La CI headless può verificare contratti, lifecycle e device ownership tramite mock, ma non certifica il supporto degli operatori sulla GPU dell'utente. Dopo `./install.sh`, `python -m core.environment_check` esegue il probe XPU reale. La prima esecuzione di Community-1 e HTDemucs sul sistema target costituisce anche il controllo degli operatori specifici dei due modelli.
+La CI headless verifica la logica, ma non certifica il supporto degli operatori sulla GPU dell'utente. Dopo `./install.sh`, `ultratranscribr --check` esegue il probe XPU reale. La prima esecuzione di Community-1 e HTDemucs sul sistema target costituisce anche il controllo degli operatori specifici dei due modelli.

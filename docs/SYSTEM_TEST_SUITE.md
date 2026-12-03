@@ -2,7 +2,7 @@
 
 Suite di collaudo manuale end-to-end per il sistema reale di riferimento **CachyOS/Arch + KDE Plasma + Wayland**.
 
-Questa suite integra i test automatici e `docs/DICTATION_VALIDATION.md`. Non sostituisce `pytest`: serve a verificare ciò che CI/offscreen non può provare realmente, in particolare hardware audio/GPU, PipeWire, XDG Portal, focus, clipboard, applicazioni esterne, latenza e lifecycle dei processi.
+Questa suite integra i test automatici e `docs/DICTATION_VALIDATION.md`. Non sostituisce `cargo test`: serve a verificare ciò che la CI non può provare realmente, in particolare hardware audio/GPU, PipeWire, XDG Portal, focus, clipboard, applicazioni esterne, latenza e lifecycle dei processi.
 
 ## Convenzioni
 
@@ -47,7 +47,7 @@ KDE Plasma:
 Wayland/X11:
 PipeWire:
 Python:
-PySide6:
+Rust:
 GPU Intel:
 Driver/Compute Runtime:
 whisper.cpp commit:
@@ -90,33 +90,35 @@ git rev-parse HEAD
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-002 — Compileall — P0
+## SYS-002 — Worker Python — P0
 
 ```fish
-.venv/bin/python -m compileall -q main.py config core ui tests
+.venv/bin/python -m compileall -q core config tests
+.venv/bin/python -m unittest discover -s tests
 ```
 
 **Atteso**: exit code `0`, nessun traceback.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-003 — Suite pytest completa — P0
+## SYS-003 — Suite Rust completa — P0
 
 ```fish
-.venv/bin/python -m pytest
+cargo test --workspace --all-features
 ```
 
 **Atteso**: tutti i test passano.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-004 — Sintassi frontend — P0
+## SYS-004 — Formato e lint — P0
 
 ```fish
-.venv/bin/pyside6-qmllint --unqualified info -I ui/qml ui/qml/*.qml
+cargo fmt --all --check
+cargo clippy --workspace --all-features --all-targets -- -D warnings
 ```
 
-**Atteso**: il comando termina con exit code `0` e nessun `Warning`/`Error`.
+**Atteso**: exit code `0`.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -172,31 +174,27 @@ chmod +x install.sh
 
 ## SYS-012 — Environment check — P0
 
-`setvars.sh` è fornito da Intel in sintassi Bash e non deve essere `source`-ato direttamente da fish. Eseguire il check in un sottoprocesso Bash che carica oneAPI e poi avvia Python:
+Non caricare prima `setvars.sh`: il programma isola da solo l'ambiente oneAPI.
 
 ```fish
-bash -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 && exec .venv/bin/python -m core.environment_check'
+ultratranscribr --check
 ```
 
-**Atteso**: nessun requisito obbligatorio in stato FAIL.
+**Atteso**: nessun requisito in stato ERRORE, exit code `0`.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-013 — Dictation Doctor — P0
+## SYS-013 — Desktop per la Dettatura — P0
 
 ```fish
-.venv/bin/python tools/dictation_doctor.py
+ultratranscribr --check | grep Dettatura
 ```
 
 **Atteso**
 
-- Wayland: OK;
-- D-Bus sessione: OK;
-- Portal Desktop: OK;
-- GlobalShortcuts: OK;
-- RemoteDesktop: OK;
-- NotifyKeyboardKeysym disponibile;
-- eventuali WARN sono compresi e non bloccanti.
+- sessione Wayland: OK;
+- portali GlobalShortcuts e RemoteDesktop: OK;
+- eventuali AVVISO sono compresi e non bloccanti.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -207,13 +205,13 @@ bash -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 && exec .venv/bin/p
 ## SYS-020 — Avvio canonico — P0
 
 ```fish
-.venv/bin/python main.py
+~/.local/bin/ultratranscribr
 ```
 
 **Atteso**
 
 - finestra principale visibile;
-- nessun traceback;
+- nessun errore nel log;
 - nessun freeze;
 - dimensione non inferiore a 1200×800;
 - UI caricata completamente.
@@ -228,7 +226,7 @@ bash -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 && exec .venv/bin/p
 2. Chiudere esplicitamente dal tray.
 3. Riavviare.
 
-**Atteso**: geometria precedente ripristinata nei limiti consentiti.
+**Atteso**: dimensione precedente ripristinata nei limiti consentiti (la posizione è decisa dal compositor Wayland).
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -564,19 +562,19 @@ Eseguire **Live + Final** e almeno una volta **Push-to-talk + Toggle** per ogni 
 
 # 9. Dettatura — clipboard e focus avversi
 
-## SYS-140 — Clipboard semplice preservata — P0
+## SYS-140 — Clipboard precedente raggiungibile — P0
 
-**Procedura**: copiare una stringa nota, dettare, poi incollare manualmente altrove.
+**Procedura**: copiare una stringa nota, dettare, poi aprire la cronologia di Klipper.
 
-**Atteso**: la stringa originale è ancora nel clipboard.
+**Atteso**: il testo dettato è nel clipboard e la stringa originale è la voce precedente di Klipper.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-141 — Clipboard MIME non testuale — P1
+## SYS-141 — Incolla non riuscito — P1
 
-**Procedura**: copiare un'immagine o altro contenuto MIME, dettare, poi incollare dove supportato.
+**Procedura**: negare il permesso RemoteDesktop e dettare.
 
-**Atteso**: contenuto MIME precedente ripristinato.
+**Atteso**: errore visibile nell'overlay e intero testo dettato disponibile nel clipboard.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -807,9 +805,9 @@ Aggiungere almeno tre file.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-303 — Drag-and-drop multiplo — P1
+## SYS-303 — Selezione multipla — P1
 
-**Atteso**: file validi aggiunti una sola volta; nessun duplicato spurio.
+**Atteso**: i file scelti nella finestra di dialogo vengono aggiunti una sola volta; nessun duplicato spurio.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -1042,7 +1040,7 @@ I test di terminazione forzata possono lasciare dati parziali intenzionalmente. 
 Eseguire almeno 20 sessioni brevi col modello che verrà usato normalmente.
 
 ```fish
-.venv/bin/python tools/dictation_validation_report.py ~/.local/share/ultratranscribr/dictation-metrics.jsonl
+ultratranscribr --dictation-report
 ```
 
 Registrare:
@@ -1094,15 +1092,15 @@ Eseguire Live + File + brevi Dictation compatibili per almeno 10 minuti.
 
 # 20. Sicurezza e confini desktop
 
-## SYS-800 — Nessun WebEngine a runtime — P0
+## SYS-800 — Nessun contenuto web a runtime — P0
 
-**Atteso**: l'interfaccia è solo Qt Quick/QML; durante l'uso non viene caricato alcun modulo `QtWebEngine` o `QtWebChannel` e nessun contenuto HTTP(S) esterno viene aperto nell'applicazione.
+**Atteso**: l'interfaccia è nativa; nessun contenuto HTTP(S) esterno viene aperto nell'applicazione e la rete serve soltanto per scaricare i modelli.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
 ## SYS-801 — Overlay Dictation presentation-only — P0
 
-**Atteso**: l'overlay Dictation è una finestra QML locale che non prende il focus e non espone operazioni applicative.
+**Atteso**: l'overlay Dictation è una superficie layer-shell locale che non prende il focus e non espone operazioni applicative.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -1114,7 +1112,7 @@ Eseguire Live + File + brevi Dictation compatibili per almeno 10 minuti.
 
 ## SYS-803 — Restore token non esposto alla UI — P0
 
-**Atteso**: il token RemoteDesktop non compare nello stato esposto al QML, nelle impostazioni o nei log normali.
+**Atteso**: il token RemoteDesktop non compare nella UI, nelle impostazioni o nei log normali.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -1125,9 +1123,9 @@ Eseguire Live + File + brevi Dictation compatibili per almeno 10 minuti.
 Una build può essere considerata **system validated** soltanto se:
 
 - [ ] tutti i P0 applicabili sono PASS;
-- [ ] suite pytest completa PASS;
+- [ ] suite Rust completa PASS;
 - [ ] installer/self-check PASS;
-- [ ] Dictation Doctor senza FAIL;
+- [ ] desktop per la Dettatura senza AVVISO;
 - [ ] GlobalShortcuts funzionante su KDE Wayland;
 - [ ] RemoteDesktop keyboard-only funzionante;
 - [ ] Dictation funziona in Firefox;
@@ -1142,7 +1140,7 @@ Una build può essere considerata **system validated** soltanto se:
 - [ ] File singolo e batch PASS;
 - [ ] Riunione completa, diarizzazione e review PASS;
 - [ ] history/recovery PASS;
-- [ ] clipboard preservato durante Dictation;
+- [ ] clipboard precedente raggiungibile dopo Dictation;
 - [ ] overlay non ruba focus;
 - [ ] scheduling Dictation > Live > File osservato correttamente;
 - [ ] nessun processo/sink posseduto resta orfano dopo Quit;
@@ -1188,9 +1186,8 @@ P2 PASS:
 P2 FAIL:
 P2 SKIP:
 
-pytest:
-Dictation Doctor:
-Environment check:
+cargo test:
+ultratranscribr --check:
 
 Latenza Dictation median/p95:
 

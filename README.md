@@ -1,11 +1,11 @@
 # UltraTranscribr
 
-UltraTranscribr è un'applicazione desktop Linux local-first per trascrizione **Live**, **File**, **Riunione** e **Dettatura globale**. L'interfaccia usa PySide6 6.11+/Qt Quick e QML; l'inferenza resta locale.
+UltraTranscribr è un'applicazione desktop Linux local-first per trascrizione **Live**, **File**, **Riunione** e **Dettatura globale**. È scritta in Rust (interfaccia [iced](https://iced.rs)); l'inferenza resta locale.
 
 La configurazione di riferimento è CachyOS/Arch Linux con GPU Intel e due runtime di accelerazione:
 
 - `whisper.cpp` compilato con **GGML SYCL / Level Zero** per Whisper;
-- **PyTorch XPU** per diarizzazione pyannote e separazione vocale Demucs.
+- **PyTorch XPU** per le Riunioni (Qwen, pyannote) e la separazione vocale Demucs, in processi Python separati che terminano a fine lavoro.
 
 La revisione offre **Lista compatta**, **Due colonne** e **Documento continuo**,
 con autosalvataggio, Undo/Redo persistenti e sincronizzazione con l'audio.
@@ -28,26 +28,27 @@ Dettagli e limiti verificati: [rapporto UX](docs/archive/UX_IMPLEMENTATION_2026-
 - Correzione manuale dello speaker per ogni intervento, inclusi i casi `Speaker ?`, senza sovrascrivere il risultato automatico.
 - Nomi speaker e correzioni manuali senza creare una libreria biometrica/voiceprint.
 - Cronologia persistente, recovery audio e retention configurabile.
-- UI Dark Neumorphism con stato canonico mantenuto in Python.
+- UI Dark Neumorphism nativa Wayland, icona nel vassoio, istanza unica.
 
 ## Requisiti
 
 Configurazione supportata di riferimento:
 
 - Linux x86_64, prima classe CachyOS/Arch + KDE;
-- Python 3.12+;
+- toolchain Rust stabile (`cargo`) per compilare l'applicazione;
+- Python 3.12+ per i processi XPU;
 - Intel oneAPI in `/opt/intel/oneapi`;
 - Intel Compute Runtime e Level Zero;
 - GPU Intel visibile a SYCL e PyTorch XPU;
-- `git`, `cmake`, `ffmpeg`;
-- PipeWire-Pulse/PulseAudio con `pactl` per cattura di sistema/per-applicazione;
+- `git`, `cmake`, `ffmpeg` (con `ffprobe`);
+- PipeWire-Pulse/PulseAudio per cattura di sistema/per-applicazione;
 - per Dettatura globale su Wayland: `xdg-desktop-portal` e `xdg-desktop-portal-kde`.
 
 Pacchetti Arch/CachyOS tipici:
 
 ```bash
 sudo pacman -S --needed \
-  python git cmake ffmpeg \
+  rust python git cmake ffmpeg \
   intel-oneapi-basekit intel-compute-runtime level-zero \
   libpulse pipewire-pulse xdg-desktop-portal xdg-desktop-portal-kde
 ```
@@ -64,8 +65,10 @@ chmod +x install.sh
 Avvio canonico:
 
 ```bash
-.venv/bin/python main.py
+~/.local/bin/ultratranscribr
 ```
+
+`--start-in-tray` avvia il programma direttamente nel vassoio. È ammessa una sola istanza per volta.
 
 Le nuove **Riunioni** usano **Qwen3-ASR-1.7B** per il testo e **Community-1**
 con finestre di 3 secondi per gli interlocutori. Live, Dettatura e File continuano
@@ -88,14 +91,13 @@ L'italiano e le altre lingue supportate usano l'allineatore multilingue Qwen:
 il modello CTC inglese non viene usato su parole italiane. I miglioramenti di
 accuratezza misurati sull'inglese non sono una garanzia per l'italiano.
 Le riunioni precedenti mantengono il motore e le correzioni salvati.
-Il recupero sperimentale dei confini Whisper resta disattivato normalmente.
 
 `install.sh` è non interattivo rispetto ai componenti di inferenza e installa sempre:
 
-1. dipendenze applicative Python;
+1. applicazione Rust compilata in `~/Programmi/UltraTranscribr` (`ULTRATRANSCRIBR_INSTALL_DIR` per cambiarla) con collegamento in `~/.local/bin`;
 2. PyTorch e torchaudio Intel XPU pinning stabile;
 3. TorchCodec compatibile richiesto da pyannote;
-4. `pyannote.audio` e `demucs-infer`;
+4. `pyannote.audio`, `demucs-infer` e i componenti Qwen;
 5. la revisione validata di `whisper.cpp` (o il ref scelto) compilata con SYCL e il runtime `whisper-server`;
 6. modello Whisper predefinito `large-v3` e modello VAD;
 7. integrazione desktop;
@@ -121,7 +123,7 @@ Per forzare la ricompilazione della revisione selezionata:
 ULTRATRANSCRIBR_FORCE_REBUILD=1 ./install.sh
 ```
 
-Il frontend QML usa Qt Multimedia: il sistema deve fornire `libpulse.so.0`, oltre alle librerie grafiche Qt e a PortAudio. Il controllo delle dipendenze dell'installer importa anche Qt Quick/QML/Multimedia, così una libreria nativa mancante viene segnalata prima dell'avvio della UI.
+`ULTRATRANSCRIBR_RUST_ONLY=1 ./install.sh` aggiorna soltanto l'applicazione, senza toccare Python, whisper.cpp e modelli.
 
 ## Modelli Whisper
 
@@ -129,7 +131,7 @@ La UI gestisce:
 
 - Large v3 — `large-v3` (**predefinito**)
 
-I modelli sono mantenuti nella cache XDG di UltraTranscribr e possono essere gestiti dalla UI.
+I modelli sono mantenuti nella cache XDG di UltraTranscribr e possono essere gestiti dalla UI. Ogni download è fissato a una revisione e verificato con SHA-256; un download interrotto riprende da dove era arrivato.
 
 ## Riunioni e diarizzazione
 
@@ -202,7 +204,7 @@ Community-1 è utilizzabile localmente ma il repository ufficiale Hugging Face r
 .venv/bin/hf auth login
 ```
 
-Al primo uso UltraTranscribr risolve la revisione del modello, scarica lo snapshot in una directory temporanea e lo rende attivo solo dopo aver verificato che il payload sia completo. La revisione scaricata viene registrata nella cache locale; le esecuzioni successive caricano il modello da disco.
+**Prepara modelli riunioni** scarica le revisioni fissate in `config/qwen-models.json` e ne verifica dimensione e SHA-256; le esecuzioni successive caricano i modelli da disco, senza rete.
 
 Il token Hugging Face non viene scritto nelle impostazioni di UltraTranscribr.
 
@@ -222,18 +224,14 @@ Un requisito GPU non soddisfatto produce invece un errore esplicito e diagnostic
 ## Self-check
 
 ```bash
-env -u LD_LIBRARY_PATH .venv/bin/python -m core.environment_check
+ultratranscribr --check
 ```
+
+Il report controlla cartella del programma, oneAPI, Level Zero, Compute Runtime, GPU Intel, `ffmpeg`/`ffprobe`, `whisper-server` SYCL, modelli Whisper e VAD, PyTorch XPU con una vera operazione sulla GPU e le dipendenze Python. Per la Dettatura globale segnala, senza considerarli bloccanti, la sessione Wayland e i portali necessari.
+
+`ultratranscribr --check-whisper` verifica soltanto `whisper-server`, `--prepare-models` scarica i modelli Whisper predefiniti, `--dictation-report` riassume le latenze misurate della Dettatura.
 
 Non eseguire prima `source /opt/intel/oneapi/setvars.sh`: PyTorch XPU usa le proprie librerie Intel e quelle di oneAPI ne impediscono il caricamento. `whisper-server` riceve l'ambiente oneAPI in modo isolato dal programma.
-
-Il report controlla almeno Python, oneAPI, Level Zero, Intel Compute Runtime/GPU, PyTorch XPU, ffmpeg, whisper-server SYCL, modelli Whisper/VAD e le dipendenze pyannote/Demucs.
-
-Per la Dettatura globale:
-
-```bash
-.venv/bin/python tools/dictation_doctor.py
-```
 
 ## Dati e privacy
 
@@ -244,6 +242,7 @@ Configurazione:      ~/.config/ultratranscribr/
 Dati/storico:        ~/.local/share/ultratranscribr/
 Registrazioni:       ~/.local/share/ultratranscribr/recordings/
 Cache/modelli:       ~/.cache/ultratranscribr/
+Log:                 ~/.config/ultratranscribr/ultratranscribr.log
 ```
 
 Trascrizione, diarizzazione e separazione vocale vengono eseguite localmente. La rete è necessaria per il download iniziale dei modelli; l'audio e i transcript non vengono inviati a Hugging Face dalla pipeline di diarizzazione.
@@ -251,30 +250,29 @@ Trascrizione, diarizzazione e separazione vocale vengono eseguite localmente. La
 ## Sviluppo e test
 
 ```bash
-.venv/bin/python -m compileall -q main.py config core ui tests tools
-.venv/bin/python -m pytest -q
+cargo fmt --all --check
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo test --workspace --all-features
+python -m compileall -q core config tests
+.venv/bin/python -m unittest discover -s tests
 bash -n install.sh
-pyside6-qmllint --unqualified info -I ui/qml ui/qml/*.qml
 ```
 
-La CI headless verifica logica, contratti, sintassi e lifecycle senza fingere la presenza di una GPU Intel reale. Il test fisico di PyTorch XPU, Community-1 e HTDemucs resta parte del self-check/installazione sul sistema target.
+La compilazione richiede le librerie di sviluppo di PulseAudio (`libpulse`) e `libxkbcommon`; i test usano `ffmpeg`. La CI esegue gli stessi controlli senza fingere la presenza di una GPU Intel reale: PyTorch XPU, Community-1 e HTDemucs si collaudano sul sistema target.
 
-La documentazione della pipeline Riunione è in `docs/MEETING_PIPELINE.md`; il batch Riunioni è descritto in `docs/MEETING_BATCH.md`; quella della Dettatura globale in `docs/DICTATION.md` e `docs/DICTATION_VALIDATION.md`.
+| Cartella | Contenuto |
+|---|---|
+| `crates/ut-core` | regole pure: testo, tempi, allineamento interlocutori, export, impostazioni |
+| `crates/ut-infra` | audio PulseAudio/PipeWire, `whisper-server`, processi XPU, archivio, portali, controller dei flussi |
+| `crates/ut-ui` | interfaccia iced, vassoio, overlay della dettatura |
+| `core`, `config` | processo Python XPU delle Riunioni e di Demucs (`core/qwen_worker.py`) |
+
+Le schermate si rigenerano, con dati fittizi e cartelle isolate, con `cargo run --release --features capture -- --capture-ui CARTELLA --populated`.
+
+La documentazione della pipeline Riunione è in `docs/MEETING_PIPELINE.md`; il batch Riunioni è descritto in `docs/MEETING_BATCH.md`; quella della Dettatura globale in `docs/DICTATION.md` e `docs/DICTATION_VALIDATION.md`; il collaudo manuale in `docs/SYSTEM_TEST_SUITE.md`.
 
 ## Licenza
 
 MIT, vedi [LICENSE](LICENSE).
 
-### Interfaccia QML
-
-`ui/qml/Main.qml` compone le sei viste native Qt Quick. Gli adapter in `ui/adapters/` espongono modelli Qt e delegano i flussi a `ApplicationService`; i risultati dei worker raggiungono la GUI con connessioni queued. Non viene inizializzato WebEngine nel programma: la precedente interfaccia web è stata rimossa e resta consultabile nella cronologia git.
-
-Verifica locale: `QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software pytest -q` e `pyside6-qmllint --unqualified info -I ui/qml ui/qml/*.qml`. Il rendering software serve ai test funzionali; gli screenshot degli effetti richiedono il renderer grafico Qt Quick.
-
-Per rigenerare lo shader: `pyside6-qsb --qt6 -o ui/qml/shaders/inset.frag.qsb ui/qml/shaders/inset.frag`. Per catturare le schermate con dati isolati: `python tools/capture_ui.py --output tests/visual/after`. Il fixture sostituisce esclusivamente il rilevamento GPU: non esegue inferenza e non introduce un fallback CPU nel programma.
-
-Audit e limiti di accettazione del porting: [docs/archive/QML_AUDIT_2026-10-01.md](docs/archive/QML_AUDIT_2026-10-01.md).
-
-Correzioni successive e prove sul desktop reale con riunioni lunghe: [docs/archive/POST_AUDIT_2026-10-25.md](docs/archive/POST_AUDIT_2026-10-25.md).
-
-Collaudo di Whisper/SYCL, diarizzazione, Live e registrazione con audio reale: [docs/archive/RELEASE_VALIDATION_2026-10-26.md](docs/archive/RELEASE_VALIDATION_2026-10-26.md).
+Gli audit e i collaudi delle versioni Python/QML precedenti sono in [docs/archive](docs/archive/README.md).

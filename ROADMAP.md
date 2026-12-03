@@ -3,6 +3,8 @@
 Previous UX cycle (completed, archived): [approved roadmap](docs/archive/ROADMAP_UX_2026-10-29.md) and [implementation/validation report](docs/archive/UX_IMPLEMENTATION_2026-10-29.md).
 The checked phases below describe earlier development cycles.
 
+The desktop application was rewritten in Rust (`crates/`) in December 2026. The phases below were first delivered by the Python/Qt application: names of Python modules, QML and WebChannel refer to it. One item is not in the Rust application: drag-and-drop of files, which the windowing library does not support on Wayland.
+
 This roadmap is the implementation checklist for the next development cycle. Items are ordered to reduce data-loss risk first, then improve usability and finally expand the audio/session architecture.
 
 Legend: `[ ]` planned · `[~]` in progress · `[x]` completed
