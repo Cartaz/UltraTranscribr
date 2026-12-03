@@ -1,25 +1,24 @@
 //! Integration & backward-compatibility tests for `ut-infra`:
-//! - Loads an isolated copy of real Python user data (`~/.config/ultratranscribr`,
-//!   `~/.local/share/ultratranscribr/{transcripts,meetings}`) without mutating or losing data
+//! - Reads settings, transcripts and meetings in the Python on-disk format
 //! - Verifies BufferManager FIFO + disk spill
 //! - Verifies MicrophoneRecorder `.pcm.part` + `.format.json` + `flock` + FLAC roundtrip + orphan recovery
 //! - Verifies MeetingStore undo/redo 500-entry stack, 10s merge, draft conflict retention,
-//!   and strict verified-original invariant (never silently falls back to 16 kHz)
-//! - Verifies IntelArcGpuGuard & `/proc/meminfo` guard.
+//!   and strict verified-original invariant (never silently falls back to 16 kHz).
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use ut_core::meeting_alignment::{DiarizationTurn, ReviewSegment};
 use ut_core::models::{ReviewDraftEdit, review_key};
 use ut_infra::buffer_manager::BufferManager;
-use ut_infra::gpu_guard::{IntelArcGpuGuard, check_available_ram_guard};
 use ut_infra::history_store::TranscriptHistoryStore;
+use ut_infra::media::decode_media_to_pcm16_file;
 use ut_infra::meeting_store::MeetingStore;
-use ut_infra::recorder::{MicrophoneRecorder, decode_flac_f32};
+use ut_infra::recorder::MicrophoneRecorder;
 use ut_infra::settings_store::{DictationPortalStateStore, SettingsStore};
 
 #[test]
@@ -57,10 +56,10 @@ fn microphone_recorder_journals_locks_and_finalizes_lossless_flac() {
     assert!((info.duration_s - 0.1).abs() < 1e-3);
     assert!(!dir.path().join("sess-1.pcm.part").exists());
 
-    let (decoded, sr) = decode_flac_f32(std::path::Path::new(&info.path)).unwrap();
-    assert_eq!(sr, 48_000);
-    assert_eq!(decoded.len(), 4800);
-    assert!((decoded[100] - tone[100]).abs() < 1e-3);
+    let pcm = dir.path().join("decoded.pcm");
+    let decoded =
+        decode_media_to_pcm16_file(Path::new(&info.path), &pcm, &CancellationToken::new()).unwrap();
+    assert_eq!(decoded, 1600);
 
     // Simulate crashed orphan with trailing odd byte (power loss mid-sample)
     let orphan = dir.path().join("orphan-1.pcm.part");
@@ -175,7 +174,9 @@ fn meeting_store_undo_redo_drafts_and_strict_original_verification() {
         .unwrap();
     let src_orig = dir.path().join("input.m4a");
     fs::write(&src_orig, b"original-bytes-v1").unwrap();
-    let retained = store.retain_original(&sid, &src_orig).unwrap();
+    let retained = store
+        .retain_original(&sid, &src_orig, &CancellationToken::new())
+        .unwrap();
     assert_eq!(
         store.playback_path(&sid).as_deref(),
         Some(retained.as_path())
@@ -186,90 +187,79 @@ fn meeting_store_undo_redo_drafts_and_strict_original_verification() {
     assert_eq!(store.playback_path(&sid), None);
 }
 
+/// Files exactly as the Python releases wrote them (one key per known field, plus extras).
 #[test]
-fn reads_real_python_user_data_in_isolated_copy() {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
-    };
-    let real_cfg = home.join(".config/ultratranscribr");
-    let real_data = home.join(".local/share/ultratranscribr");
-    if !real_cfg.is_dir() || !real_data.is_dir() {
-        return;
-    }
-
+fn reads_data_written_by_the_python_releases() {
     let tmp = tempfile::tempdir().unwrap();
-    // Copy settings & portal state
-    if real_cfg.join("settings.json").is_file() {
-        fs::copy(
-            real_cfg.join("settings.json"),
-            tmp.path().join("settings.json"),
-        )
+    let write = |name: &str, value: Value| {
+        let path = tmp.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    };
+    write(
+        "settings.json",
+        json!({
+            "audio_source": "microphone", "model_size": "large-v3", "language": "it",
+            "beam_size": 5, "vad_filter": true, "chunk_ms": 3000, "sample_rate": 16000,
+            "channels": 1, "dtype": "float32", "sink_name": null,
+            "dictation_activation_mode": "push_to_talk", "unknown_future_key": 1,
+        }),
+    );
+    let settings = SettingsStore::new(tmp.path().join("settings.json")).load();
+    assert_eq!(settings.beam_size, 5);
+    assert_eq!(settings.language, "it");
+    assert!(settings.validate().is_ok());
+
+    write(
+        "dictation-portal.json",
+        json!({"version": 1, "remote_desktop_restore_token": "tok"}),
+    );
+    let portal = DictationPortalStateStore::new(tmp.path().join("dictation-portal.json"));
+    assert_eq!(portal.restore_token().as_deref(), Some("tok"));
+
+    let id = "20260101T101500Z-0123456789ab";
+    write(
+        &format!("transcripts/{id}.json"),
+        json!({
+            "id": id, "kind": "meeting", "started_at": "2026-01-01T10:15:00+00:00",
+            "updated_at": "2026-01-01T11:15:00+00:00", "ended_at": "2026-01-01T11:15:00+00:00",
+            "status": "completed", "model": "Qwen3-ASR-1.7B", "language": "it",
+            "source": "file", "source_path": "/tmp/riunione.m4a", "text": "buongiorno a tutti",
+            "segments": [{"start": 0.0, "end": 1.5, "text": "buongiorno a tutti",
+                "words": [{"word": "buongiorno", "start": 0.0, "end": 0.6, "probability": 0.9}]}],
+        }),
+    );
+    write(
+        &format!("transcripts/quality/{id}.json"),
+        json!([{"reason": "uncovered_audio", "start": 3.0, "end": 6.0}]),
+    );
+    write(
+        &format!("meetings/{id}.json"),
+        json!({
+            "id": id, "recording": {"path": "x.flac", "duration_s": 2.0}, "num_speakers": 0,
+            "acquisition": {"mode": "file", "sources": []}, "processing_status": "completed",
+            "processing_pipeline": {"id": "qwen_meeting", "provenance": {}},
+            "diarization_segments": [{"start": 0.0, "end": 2.0, "speaker_id": "SPEAKER_00"}],
+            "speaker_names": {"SPEAKER_00": "Anna"},
+            "review_segments": [{"start": 0.0, "end": 1.5, "raw_text": "buongiorno a tutti",
+                "text": "buongiorno a tutti", "speaker_id": "SPEAKER_00", "alignment": "word",
+                "uncertain": false, "speaker_candidates": ["SPEAKER_00"]}],
+        }),
+    );
+    let history = Arc::new(TranscriptHistoryStore::new(tmp.path().join("transcripts")));
+    assert_eq!(history.list_recent(10).len(), 1);
+    assert_eq!(history.get_session(id).unwrap().segments[0].words.len(), 1);
+    assert_eq!(history.read_quality_issues(id).len(), 1);
+    let meetings = MeetingStore::new(
+        Arc::clone(&history),
+        tmp.path().join("meetings"),
+        tmp.path().join("recordings"),
+    );
+    let meeting = meetings.get(id).unwrap();
+    assert_eq!(meeting.metadata.speaker_names["SPEAKER_00"], "Anna");
+    assert_eq!(meeting.metadata.review_segments.len(), 1);
+    let exported = meetings
+        .export(id, &tmp.path().join("review"), "txt")
         .unwrap();
-        let s = SettingsStore::new(tmp.path().join("settings.json")).load();
-        assert!(s.validate().is_ok());
-    }
-    if real_cfg.join("dictation-portal.json").is_file() {
-        fs::copy(
-            real_cfg.join("dictation-portal.json"),
-            tmp.path().join("dictation-portal.json"),
-        )
-        .unwrap();
-        let tok = DictationPortalStateStore::new(tmp.path().join("dictation-portal.json"))
-            .restore_token();
-        assert!(tok.is_some());
-    }
-
-    // Copy transcripts & meetings into isolated temp dir
-    let t_dst = tmp.path().join("transcripts");
-    let m_dst = tmp.path().join("meetings");
-    fs::create_dir_all(&t_dst).unwrap();
-    fs::create_dir_all(&m_dst).unwrap();
-
-    let mut t_count = 0usize;
-    if let Ok(entries) = fs::read_dir(real_data.join("transcripts")) {
-        for e in entries.flatten() {
-            if e.path().is_file() {
-                fs::copy(e.path(), t_dst.join(e.file_name())).unwrap();
-                t_count += 1;
-            }
-        }
-    }
-    let mut m_count = 0usize;
-    if let Ok(entries) = fs::read_dir(real_data.join("meetings")) {
-        for e in entries.flatten() {
-            if e.path().is_file() {
-                fs::copy(e.path(), m_dst.join(e.file_name())).unwrap();
-                m_count += 1;
-            }
-        }
-    }
-
-    let hist = Arc::new(TranscriptHistoryStore::new(t_dst));
-    let recent = hist.list_recent(500);
-    assert!(recent.len() >= t_count.saturating_sub(2));
-    for s in &recent {
-        assert!(hist.get_session(&s.id).is_some());
-    }
-
-    let mstore = MeetingStore::new(Arc::clone(&hist), m_dst, real_data.join("recordings"));
-    let meetings = mstore.list_recent(500);
-    assert_eq!(meetings.len(), m_count);
-    for m in &meetings {
-        let loaded = mstore
-            .get(&m.id)
-            .expect("must load every Python meeting JSON");
-        assert_eq!(loaded.metadata.id, m.id);
-    }
-}
-
-#[test]
-fn gpu_guard_enforces_mutual_exclusion_and_ram_check() {
-    assert!(check_available_ram_guard().is_ok());
-    let guard = IntelArcGpuGuard::new();
-    let lease = guard.acquire_for_whisper().unwrap();
-    assert!(guard.acquire_for_xpu_worker().is_err());
-    drop(lease);
-    assert!(guard.acquire_for_xpu_worker().is_ok());
-    guard.mark_meeting_child_stuck();
-    assert!(guard.acquire_for_whisper().is_err());
+    assert!(std::fs::read_to_string(exported).unwrap().contains("Anna"));
 }

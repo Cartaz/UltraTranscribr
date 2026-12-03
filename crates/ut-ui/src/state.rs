@@ -1,28 +1,36 @@
-//! Application UI state and Elm MVU `Message` definitions for `ultratranscribr`.
+//! Application state and messages.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
-use iced::widget::svg;
-use iced::window;
+use iced::widget::{scrollable, svg};
+use iced::{Size, window};
 use suite_dbus::tray::{SimpleTrayEvent, SimpleTrayHandle};
-use ut_core::dictation_activation::DictationActivation;
-use ut_core::models::{TranscriptSession, TranscriptSessionSummary};
-use ut_core::review_timeline::ReviewTimeline;
+use ut_core::languages::meeting_language;
+use ut_core::models::{RecordingInfo, TranscriptSession, TranscriptSessionSummary, session_title};
 use ut_core::settings::Settings;
 use ut_infra::audio::AudioInventory;
 use ut_infra::controller::{
-    AppController, FileQueueItem, LiveSessionSnapshot, MeetingRuntimeSnapshot, MeetingSourceSpec,
+    AppController, DictationEvent, FileSnapshot, LiveSessionSnapshot, MeetingBatchJob,
+    MeetingRuntimeSnapshot, MeetingSourceSpec, ModelOperation,
 };
 use ut_infra::history_store::RecoveryAudioEntry;
-use ut_infra::meeting_store::LoadedMeeting;
-use ut_infra::portal_dictation::{PortalHub, PortalShortcutEvent};
-use ut_infra::whisper::WhisperModelInfo;
+use ut_infra::portal_dictation::{InjectorEvent, PortalHub, PortalShortcutEvent};
+use ut_infra::whisper_models::WhisperModelInfo;
 use ut_infra::xpu_worker::QwenModelsStatus;
 
-use crate::dictation_overlay::DictationOverlayHandle;
+#[cfg(feature = "capture")]
+use crate::capture::{Capture, CaptureMsg};
+use crate::dictation::DictationUi;
+use crate::review::{ReviewMsg, ReviewState};
+
+/// Meetings support fewer languages than Whisper: shown when the default is not one of them.
+const MEETING_FALLBACK_LANGUAGE: &str = "it";
+pub const MAX_MEETING_SOURCES: usize = 8;
+pub const HISTORY_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
@@ -43,11 +51,11 @@ pub enum ReviewLayoutMode {
 
 impl fmt::Display for ReviewLayoutMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compact => f.write_str("Lista compatta"),
-            Self::Columns => f.write_str("Due colonne"),
-            Self::Document => f.write_str("Documento continuo"),
-        }
+        f.write_str(match self {
+            Self::Compact => "Lista compatta",
+            Self::Columns => "Due colonne",
+            Self::Document => "Documento continuo",
+        })
     }
 }
 
@@ -72,307 +80,572 @@ impl fmt::Display for ChoiceItem {
     }
 }
 
+/// Which recording the player buttons act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerTarget {
+    Meeting,
+    History,
+}
+
 #[derive(Debug, Clone)]
-#[allow(clippy::enum_variant_names)]
+pub enum PlayerMsg {
+    Toggle,
+    Seek(f64),
+    Volume(f32),
+    Mute,
+    Speed(ChoiceItem),
+}
+
+#[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    DeleteHistorySession(String),
-    DeleteMeeting(String),
+    DeleteSession(String),
     DeleteMeetingAudio(String),
-    DeleteRecoveryWav(PathBuf),
+    DeleteRecording(String),
+    DeleteRecovery(PathBuf),
     DeleteWhisperModel(String),
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub struct MeetingDraft {
+    pub path: PathBuf,
+    pub language: String,
+    pub speakers: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingText {
+    HistoryRetention,
+    MeetingRetention,
+    BeamSize,
+    VadSilence,
+    BufferWarn,
+    ChunkMs,
+    SinkName,
+    SinkKeyword,
+    ServerPort,
+    BackendInstances,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingChoice {
+    Language,
+    AudioSource,
+    DictationActivation,
+    DictationInsertion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingToggle {
+    Vad,
+    Preload,
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsMsg {
+    SetAdvanced(bool),
+    ResetSection(&'static str),
+    Text(SettingText, String),
+    Choice(SettingChoice, ChoiceItem),
+    Toggle(SettingToggle, bool),
+    Save,
+    Saved(Result<Box<(Settings, Settings)>, String>),
+    RefreshModels,
+    DownloadModel(String),
+    CancelDownload,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    // Window & Lifecycle
+    // Window & lifecycle
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
-    WindowResized(window::Id, iced::Size),
-    SignalShutdown,
-    TrayEvent(SimpleTrayEvent),
-    ForceQuit,
+    WindowResized(Size),
+    Tray(SimpleTrayEvent),
+    Quit,
+    Terminate,
+    ShutdownDone,
     Tick,
 
-    // Navigation & Feedback
+    // Navigation & feedback
     SelectView(NavView),
     DismissToast,
-    CopyText(String),
+    Copy(String),
     AskConfirm(String, ConfirmAction),
     ConfirmAccept,
-    ConfirmCancel,
+    Escape,
 
-    // Live page
+    // Audio sources
     RefreshSources,
     SourcesLoaded(AudioInventory),
-    LiveSetSource(String),
+
+    // Live
+    LiveSetSource(&'static str),
     LiveSelectInput(ChoiceItem),
     LiveSelectLanguage(ChoiceItem),
     LiveResetLanguage,
     LiveToggleRecord(bool),
     LiveStart,
-    LiveStopSession(String, bool),
-    LiveRemoveSession(String),
+    LiveStop(String, bool),
     LiveStopAll(bool),
+    LiveRemove(String),
+    LiveEditTitle(String, String),
+    LiveCommitTitle(String),
 
-    // File page
+    // File
     FileBrowse,
-    FilePathsPicked(Vec<PathBuf>),
+    FilePicked(Vec<PathBuf>),
     FileSelectLanguage(ChoiceItem),
     FileResetLanguage,
     FileToggleSong(bool),
     FileToggleIsolate(bool),
-    FileStartQueue,
-    FileCancelQueue,
+    FileEnqueue,
+    FileCancel,
+    FileRemove(String),
     FileClearFinished,
     FileClearText,
 
-    // Meeting page & ReviewEditor
+    // Meeting
     MeetingSetFromFile(bool),
     MeetingAddSource,
     MeetingRemoveSource(usize),
-    MeetingEditSourceKind(usize, ChoiceItem),
-    MeetingEditSourceInput(usize, ChoiceItem),
-    MeetingBrowseFiles,
-    MeetingFilesPicked(Vec<PathBuf>),
-    MeetingRemoveDraftFile(usize),
+    MeetingSourceKind(usize, ChoiceItem),
+    MeetingSourceInput(usize, ChoiceItem),
+    MeetingBrowse,
+    MeetingPicked(Vec<PathBuf>),
+    MeetingDraftLanguage(usize, ChoiceItem),
+    MeetingDraftSpeakers(usize, String),
+    MeetingRemoveDraft(usize),
     MeetingSelectLanguage(ChoiceItem),
     MeetingResetLanguage,
     MeetingEditSpeakers(String),
     MeetingStart,
+    MeetingStarted(Result<(), String>),
     MeetingFinish,
     MeetingCancel,
-    MeetingPrepareQwen,
+    QwenPrepare,
+    QwenCancel,
+    BatchCancelJob(String),
+    BatchCancel,
+    BatchClear,
     MeetingSelect(String),
-    MeetingSetReviewMode(ReviewLayoutMode),
-    MeetingToggleFollow,
-    MeetingSelectSegment(usize),
-    MeetingEditSegmentText(usize, String),
-    MeetingSetSegmentSpeaker(usize, ChoiceItem),
-    MeetingEditSpeakerName(String, String),
-    MeetingCommitSpeakerName(String),
-    MeetingSaveDraftsNow,
-    MeetingUndo,
-    MeetingRedo,
-    MeetingToggleRawTranscript,
-    MeetingExport(String),
-    MeetingExportPathPicked(String, String, Option<PathBuf>),
-    MeetingRerunSpeakersChanged(String),
-    MeetingRerunDiarization,
-    AudioTogglePlay,
-    AudioSeekSeconds(f64),
+    Review(ReviewMsg),
+    Player(PlayerTarget, PlayerMsg),
 
-    // History page
-    HistoryRefresh,
-    HistorySearchChanged(String),
+    // History
+    ArchiveRefresh,
+    HistorySearch(String),
     HistorySelect(String),
     HistoryEditName(String),
-    HistoryCommitRename,
+    HistoryRename,
     HistorySetProfile(ChoiceItem),
-    HistoryGenerateProfile,
-    HistoryExport(String),
-    HistoryExportPathPicked(String, String, String, Option<PathBuf>),
-    HistoryRecoverWav(PathBuf),
+    HistoryGenerate,
+    HistoryToggleQuality,
+    HistoryExport(&'static str),
+    HistoryExportPicked(String, String, &'static str, Option<PathBuf>),
+    HistoryRecover(PathBuf),
 
-    // Settings page
-    SettingsSetAdvanced(bool),
-    SettingsResetSection(&'static str),
-    SettingsEditLanguage(ChoiceItem),
-    SettingsEditAudioSource(ChoiceItem),
-    SettingsToggleVad(bool),
-    SettingsEditHistoryRetention(String),
-    SettingsEditMeetingAudioRetention(String),
-    SettingsEditDictationActivation(ChoiceItem),
-    SettingsEditDictationInsertion(ChoiceItem),
-    SettingsEditBeamSize(String),
-    SettingsEditVadSilence(String),
-    SettingsEditBufferWarn(String),
-    SettingsEditChunkMs(String),
-    SettingsEditChannels(ChoiceItem),
-    SettingsEditSinkName(String),
-    SettingsEditSinkKeyword(String),
-    SettingsEditServerPort(String),
-    SettingsEditBackendInstances(String),
-    SettingsTogglePreload(bool),
-    SettingsSave,
-    SettingsRefreshModels,
-    SettingsDownloadModel(String),
-    SettingsModelFinished(String, Result<(), String>),
+    Settings(SettingsMsg),
 
-    // Logs & Diagnostics
+    // Logs & diagnostics
     LogsRefresh,
-    LogsToggleAutoScroll(bool),
+    LogsAutoScroll(bool),
     LogsRunDiagnostics,
     DiagnosticsDone(String),
 
-    // Dictation Wayland Portal
+    // Dictation
     PortalReady(Result<Arc<PortalHub>, String>),
-    PortalShortcut(PortalShortcutEvent),
+    ShortcutsReady(Result<(), String>),
+    Shortcut(PortalShortcutEvent),
+    Dictation(DictationEvent),
+    Injector(InjectorEvent),
+    OverlayExpired(u64),
 
-    // Capture-UI verification mode
-    CaptureStep(usize),
-    CaptureSaved(usize, iced::window::Screenshot),
-
-    // Async result feedback
-    AsyncFeedback(Result<String, String>),
+    #[cfg(feature = "capture")]
+    Capture(CaptureMsg),
 }
 
-#[derive(Debug, Clone)]
-pub struct CaptureConfig {
-    pub output_dir: PathBuf,
-    pub populated: bool,
-    pub width: u32,
-    pub height: u32,
+/// Selected session of the History page with what is stored beside it.
+pub struct HistorySelection {
+    pub session: TranscriptSession,
+    pub recording: Option<RecordingInfo>,
+    pub quality: String,
+    pub quality_expanded: bool,
+    pub name_input: String,
+    pub profile: String,
+}
+
+impl HistorySelection {
+    pub fn text(&self) -> &str {
+        if self.profile == "raw" {
+            &self.session.text
+        } else {
+            self.session
+                .derived_outputs
+                .get(&self.profile)
+                .map(String::as_str)
+                .unwrap_or_default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SettingInputs {
+    values: HashMap<u8, String>,
+}
+
+impl SettingInputs {
+    pub fn get(&self, field: SettingText) -> &str {
+        self.values
+            .get(&(field as u8))
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    pub fn set(&mut self, field: SettingText, value: String) {
+        self.values.insert(field as u8, value);
+    }
+
+    pub fn load(&mut self, s: &Settings) {
+        use SettingText as T;
+        for (field, value) in [
+            (T::HistoryRetention, s.history_retention_days.to_string()),
+            (
+                T::MeetingRetention,
+                s.meeting_audio_retention_days.to_string(),
+            ),
+            (T::BeamSize, s.beam_size.to_string()),
+            (T::VadSilence, s.vad_min_silence_ms.to_string()),
+            (T::BufferWarn, s.buffer_warn_threshold.to_string()),
+            (T::ChunkMs, s.chunk_ms.to_string()),
+            (T::SinkName, s.sink_name.clone().unwrap_or_default()),
+            (T::SinkKeyword, s.sink_search_keyword.clone()),
+            (T::ServerPort, s.server_port.to_string()),
+            (T::BackendInstances, s.backend_instances.to_string()),
+        ] {
+            self.set(field, value);
+        }
+    }
+
+    /// Copies what was typed into the settings; a number that cannot be read is an error.
+    pub fn apply(&self, s: &mut Settings) -> Result<(), String> {
+        use SettingText as T;
+        s.history_retention_days =
+            parse_number(self.get(T::HistoryRetention), "Conserva per giorni")?;
+        s.meeting_audio_retention_days =
+            parse_number(self.get(T::MeetingRetention), "Audio riunioni")?;
+        s.beam_size = parse_number(self.get(T::BeamSize), "Beam size")?;
+        s.vad_min_silence_ms = parse_number(self.get(T::VadSilence), "Silenzio VAD")?;
+        s.buffer_warn_threshold = parse_number(self.get(T::BufferWarn), "Soglia buffer")?;
+        s.chunk_ms = parse_number(self.get(T::ChunkMs), "Chunk")?;
+        s.server_port = parse_number(self.get(T::ServerPort), "Porta server")?;
+        s.backend_instances = parse_number(self.get(T::BackendInstances), "Istanze backend")?;
+        let sink = self.get(T::SinkName).trim();
+        s.sink_name = (!sink.is_empty()).then(|| sink.to_string());
+        s.sink_search_keyword = self.get(T::SinkKeyword).trim().to_string();
+        Ok(())
+    }
+}
+
+fn parse_number<T: std::str::FromStr>(raw: &str, label: &str) -> Result<T, String> {
+    raw.trim()
+        .parse()
+        .map_err(|_| format!("{label}: inserisci un numero intero valido."))
+}
+
+pub fn parse_speakers(raw: &str) -> Result<u32, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    parse_number::<u32>(raw, "Interlocutori").and_then(ut_infra::controller::validate_speakers)
 }
 
 pub struct AppState {
     pub controller: Arc<AppController>,
     pub main_window: Option<window::Id>,
+    pub window_size: Size,
+    pub resized_at: Option<Instant>,
     pub view: NavView,
     pub brand_svg: svg::Handle,
-    pub tray_handle: Option<SimpleTrayHandle>,
-    pub portal_hub: Option<Arc<PortalHub>>,
-    pub dictation_activation: DictationActivation,
-    pub dictation_overlay: Option<DictationOverlayHandle>,
+    pub tray: Option<SimpleTrayHandle>,
+    pub closing: bool,
+    pub dictation: DictationUi,
 
-    // Toast & Confirmation
     pub toast: Option<String>,
-    pub confirm_modal: Option<(String, ConfirmAction)>,
+    pub confirm: Option<(String, ConfirmAction)>,
 
-    // Audio inventory
     pub inventory: AudioInventory,
 
-    // Live state
-    pub live_source: String,
-    pub live_selected_input: String,
+    pub live_source: &'static str,
+    pub live_input: String,
     pub live_language: String,
-    pub live_record_audio: bool,
+    pub live_record: bool,
     pub live_sessions: Vec<LiveSessionSnapshot>,
+    pub live_titles: HashMap<String, String>,
 
-    // File state
-    pub file_selected_paths: Vec<PathBuf>,
+    pub file_paths: Vec<PathBuf>,
     pub file_language: String,
-    pub file_song_mode: bool,
-    pub file_isolate_vocals: bool,
-    pub file_status: String,
-    pub file_progress: u32,
-    pub file_queue: Vec<FileQueueItem>,
-    pub file_text: String,
-    pub file_session_id: Option<String>,
+    pub file_song: bool,
+    pub file_isolate: bool,
+    pub file: FileSnapshot,
 
-    // Meeting state
     pub meeting_from_file: bool,
     pub meeting_sources: Vec<MeetingSourceSpec>,
-    pub meeting_draft_files: Vec<PathBuf>,
+    pub meeting_drafts: Vec<MeetingDraft>,
     pub meeting_language: String,
-    pub meeting_num_speakers_text: String,
+    pub meeting_speakers: String,
+    pub meeting_starting: bool,
     pub meeting_runtime: MeetingRuntimeSnapshot,
-    pub qwen_status: QwenModelsStatus,
-    pub meetings_list: Vec<TranscriptSessionSummary>,
-    pub selected_meeting: Option<LoadedMeeting>,
-    pub review_mode: ReviewLayoutMode,
-    pub review_following: bool,
-    pub review_selected_index: usize,
-    pub review_draft_edits: BTreeMap<usize, String>,
-    pub review_speaker_name_drafts: BTreeMap<String, String>,
-    pub review_raw_expanded: bool,
-    pub review_rerun_speakers_text: String,
-    pub review_draft_status: String,
-    pub review_timeline: ReviewTimeline,
-    pub review_active_indices: Vec<usize>,
-    pub review_audio_available: bool,
-    pub audio_playing: bool,
-    pub audio_position_s: f64,
-    pub audio_duration_s: f64,
-    pub review_scroll_id: iced::widget::scrollable::Id,
+    pub meeting_queue: Vec<MeetingBatchJob>,
+    pub meetings: Vec<TranscriptSessionSummary>,
+    pub qwen: QwenModelsStatus,
+    pub review: ReviewState,
+    pub meeting_audio: Option<PathBuf>,
+    pub meeting_scroll: scrollable::Id,
 
-    // History state
     pub history_query: String,
-    pub history_list: Vec<TranscriptSessionSummary>,
-    pub selected_history: Option<TranscriptSession>,
-    pub history_name_input: String,
-    pub history_profile: String,
-    pub recovery_wavs: Vec<RecoveryAudioEntry>,
+    pub history: Vec<TranscriptSessionSummary>,
+    pub history_selected: Option<HistorySelection>,
+    pub recovery: Vec<RecoveryAudioEntry>,
 
-    // Settings draft state
     pub settings_advanced: bool,
     pub settings_draft: Settings,
+    pub settings_inputs: SettingInputs,
     pub settings_dirty: bool,
     pub whisper_models: Vec<WhisperModelInfo>,
-    pub model_busy: Option<String>,
-    pub model_progress: u32,
-    pub s_history_retention: String,
-    pub s_meeting_retention: String,
-    pub s_beam_size: String,
-    pub s_vad_silence: String,
-    pub s_buffer_warn: String,
-    pub s_chunk_ms: String,
-    pub s_sink_name: String,
-    pub s_sink_keyword: String,
-    pub s_server_port: String,
-    pub s_backend_instances: String,
+    pub model_operation: Option<ModelOperation>,
 
-    // Logs state
     pub log_text: String,
     pub log_auto_scroll: bool,
-    pub diagnostics_text: String,
+    pub diagnostics: String,
 
-    // Capture automation
-    pub capture: Option<CaptureConfig>,
+    #[cfg(feature = "capture")]
+    pub capture: Option<Capture>,
+}
+
+/// Meeting language matching a general one.
+pub fn meeting_language_or_default(language: &str) -> String {
+    meeting_language(language).unwrap_or_else(|_| MEETING_FALLBACK_LANGUAGE.to_string())
+}
+
+pub fn source_key(source: &str) -> &'static str {
+    match source {
+        "application" => "application",
+        "microphone" => "microphone",
+        _ => "system",
+    }
 }
 
 impl AppState {
-    pub fn sync_settings_inputs(&mut self) {
-        let s = &self.settings_draft;
-        self.s_history_retention = s.history_retention_days.to_string();
-        self.s_meeting_retention = s.meeting_audio_retention_days.to_string();
-        self.s_beam_size = s.beam_size.to_string();
-        self.s_vad_silence = s.vad_min_silence_ms.to_string();
-        self.s_buffer_warn = s.buffer_warn_threshold.to_string();
-        self.s_chunk_ms = s.chunk_ms.to_string();
-        self.s_sink_name = s.sink_name.clone().unwrap_or_default();
-        self.s_sink_keyword = s.sink_search_keyword.clone();
-        self.s_server_port = s.server_port.to_string();
-        self.s_backend_instances = s.backend_instances.to_string();
+    pub fn is_capturing_ui(&self) -> bool {
+        #[cfg(feature = "capture")]
+        return self.capture.is_some();
+        #[cfg(not(feature = "capture"))]
+        false
     }
 
-    pub fn refresh_archive_lists(&mut self) {
-        self.history_list = self.controller.list_history(&self.history_query, 100);
-        self.meetings_list = self.controller.list_meetings(100);
-        self.recovery_wavs = self.controller.list_recovery_wavs();
+    pub fn notify(&mut self, message: impl Into<String>) {
+        self.toast = Some(message.into());
     }
 
-    pub fn open_meeting(&mut self, id: &str) {
-        self.selected_meeting = self.controller.get_meeting(id);
-        self.review_draft_edits.clear();
-        self.review_speaker_name_drafts.clear();
-        self.review_selected_index = 0;
-        self.review_raw_expanded = false;
-        self.review_draft_status = "Tutte le modifiche salvate".to_string();
-
-        if let Some(ref loaded) = self.selected_meeting {
-            self.review_rerun_speakers_text = loaded.metadata.num_speakers.to_string();
-            for (&idx, txt) in &loaded.review_drafts {
-                self.review_draft_edits.insert(idx, txt.clone());
-            }
-            for (k, v) in &loaded.metadata.speaker_names {
-                self.review_speaker_name_drafts.insert(k.clone(), v.clone());
-            }
-            self.review_timeline = ReviewTimeline::from_intervals(
-                loaded
-                    .metadata
-                    .review_segments
-                    .iter()
-                    .map(|s| (s.start, s.end)),
-            );
-            let pb = self.controller.meetings.playback_path(id);
-            self.review_audio_available = pb.is_some();
-            self.controller.player.load(pb);
-            self.audio_playing = false;
-            self.audio_position_s = 0.0;
-            self.audio_duration_s = self.controller.player.duration_seconds();
-        } else {
-            self.review_audio_available = false;
-            self.controller.player.load(None);
+    pub fn report(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.notify(e);
         }
+    }
+
+    pub fn refresh_archive(&mut self) {
+        self.history = self
+            .controller
+            .list_history(&self.history_query, HISTORY_LIMIT);
+        self.meetings = self.controller.list_meetings(HISTORY_LIMIT);
+        self.recovery = self.controller.list_recovery_wavs();
+    }
+
+    /// The inputs of a source kind; an application has no automatic choice.
+    pub fn source_inputs(&self, source: &str) -> Vec<ChoiceItem> {
+        if source == "application" {
+            return self
+                .inventory
+                .streams
+                .iter()
+                .map(|s| ChoiceItem::new(s.id.to_string(), s.display_name()))
+                .collect();
+        }
+        let devices = if source == "system" {
+            &self.inventory.monitors
+        } else {
+            &self.inventory.microphones
+        };
+        std::iter::once(ChoiceItem::new("", "Rilevamento automatico"))
+            .chain(
+                devices
+                    .iter()
+                    .map(|d| ChoiceItem::new(d.name.clone(), d.description.clone())),
+            )
+            .collect()
+    }
+
+    /// `wanted` if it still exists, else the first available input.
+    pub fn valid_input(&self, source: &str, wanted: &str) -> String {
+        let inputs = self.source_inputs(source);
+        inputs
+            .iter()
+            .find(|c| c.value == wanted)
+            .or_else(|| inputs.first())
+            .map(|c| c.value.clone())
+            .unwrap_or_default()
+    }
+
+    /// Drops selected inputs that are gone, so that what is shown is what starts.
+    pub fn revalidate_inputs(&mut self) {
+        self.live_input = self.valid_input(self.live_source, &self.live_input);
+        for index in 0..self.meeting_sources.len() {
+            let spec = &self.meeting_sources[index];
+            let input = self.valid_input(&spec.source, &spec.selected_input);
+            self.meeting_sources[index].selected_input = input;
+        }
+    }
+
+    /// Width of the segment list in the review, from the layout of the Meeting page.
+    pub fn review_pane_width(&self) -> f32 {
+        const PAGE: f32 = 2.0 * 18.0 + 210.0 + 24.0 + 14.0;
+        const GAP: f32 = 16.0;
+        const CARD: f32 = 2.0 * 14.0;
+        const SCROLLBAR: f32 = 16.0;
+        let cards = self.window_size.width - PAGE - GAP;
+        let list = cards * 13.0 / 20.0 - CARD - SCROLLBAR;
+        match self.review.mode {
+            ReviewLayoutMode::Columns => list - 210.0 - 10.0,
+            _ => list,
+        }
+        // Rounding in the layout must never make a line wrap that was measured as one.
+        .max(200.0)
+            - 4.0
+    }
+
+    pub fn sync_review_rows(&mut self) {
+        let width = self.review_pane_width();
+        self.review.set_pane_width(width);
+        self.review.prepare_rows();
+    }
+
+    pub fn select_history(&mut self, id: &str, profile: &str) {
+        let Some(session) = self.controller.get_history_session(id) else {
+            self.history_selected = None;
+            return;
+        };
+        self.history_selected = Some(HistorySelection {
+            recording: self.controller.live_recording_info(id),
+            quality: describe_quality(&self.controller.history.read_quality_issues(id)),
+            quality_expanded: false,
+            name_input: session_title(&session),
+            profile: profile.to_string(),
+            session,
+        });
+    }
+
+    pub fn player_path(&self, target: PlayerTarget) -> Option<PathBuf> {
+        match target {
+            PlayerTarget::Meeting => self.meeting_audio.clone(),
+            PlayerTarget::History => self
+                .history_selected
+                .as_ref()
+                .and_then(|s| s.recording.as_ref())
+                .map(|r| PathBuf::from(&r.path)),
+        }
+    }
+
+    /// True when the player holds this target's recording.
+    pub fn player_owns(&self, target: PlayerTarget) -> bool {
+        let source = self.controller.player.source();
+        source.is_some() && source == self.player_path(target)
+    }
+}
+
+/// One line for each passage that deserves a check.
+pub fn describe_quality(issues: &[serde_json::Value]) -> String {
+    let seconds = |issue: &serde_json::Value, key: &str| {
+        issue
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| v.max(0.0) as u64)
+    };
+    issues
+        .iter()
+        .map(|issue| {
+            let start = seconds(issue, "start").unwrap_or(0);
+            let end = seconds(issue, "end").unwrap_or(start).max(start);
+            let label = match issue.get("reason").and_then(serde_json::Value::as_str) {
+                Some("overlap_boundary_recovered") => "Parole recuperate; tempi approssimativi",
+                Some("repetition_loop") => "Ripetizione sospetta",
+                Some("uncovered_audio") => "Audio senza testo riconosciuto",
+                Some("word_text_mismatch") => "Tempi delle parole incompleti",
+                Some("segment_text_mismatch") => "Testo e tempi non coincidono",
+                _ => "Qualità da verificare",
+            };
+            let status = if is_recovered(issue) {
+                "Recuperato automaticamente; verifica ascoltando"
+            } else {
+                "Da riascoltare"
+            };
+            format!(
+                "{:02}:{:02}–{:02}:{:02} · {label} · {status}",
+                start / 60,
+                start % 60,
+                end / 60,
+                end % 60
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn is_recovered(issue: &serde_json::Value) -> bool {
+    issue
+        .get("recovered")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_numbers_are_reported_instead_of_ignored() {
+        let mut inputs = SettingInputs::default();
+        let mut settings = Settings::default();
+        inputs.load(&settings);
+        inputs.set(SettingText::BeamSize, "cinque".to_string());
+        let error = inputs.apply(&mut settings).unwrap_err();
+        assert!(error.starts_with("Beam size"), "{error}");
+        inputs.set(SettingText::BeamSize, " 5 ".to_string());
+        inputs.set(SettingText::SinkName, "  ".to_string());
+        inputs.apply(&mut settings).unwrap();
+        assert_eq!(settings.beam_size, 5);
+        assert_eq!(settings.sink_name, None);
+    }
+
+    #[test]
+    fn speakers_are_validated_not_clamped() {
+        assert_eq!(parse_speakers(""), Ok(0));
+        assert_eq!(parse_speakers(" 3 "), Ok(3));
+        assert!(parse_speakers("tre").is_err());
+        assert!(parse_speakers("21").is_err());
+    }
+
+    #[test]
+    fn quality_lines_tell_what_to_check() {
+        let text = describe_quality(&[
+            serde_json::json!({"reason": "uncovered_audio", "start": 61.0, "end": 65.4}),
+            serde_json::json!({"reason": "repetition_loop", "recovered": true}),
+        ]);
+        assert_eq!(
+            text,
+            "01:01–01:05 · Audio senza testo riconosciuto · Da riascoltare\n\
+             00:00–00:00 · Ripetizione sospetta · Recuperato automaticamente; verifica ascoltando"
+        );
     }
 }

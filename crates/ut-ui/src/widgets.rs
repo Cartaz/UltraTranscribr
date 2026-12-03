@@ -2,7 +2,9 @@
 //! (`Card.qml`, `CardHead.qml`, `NeuButton.qml`, `NeuToggle.qml`, `NeuProgress.qml`,
 //! `NeuField.qml`, `NeuCombo.qml`, `Metric.qml`, `EmptyState.qml`).
 
-use iced::widget::{Column, Row, button, column, container, pick_list, row, text, text_input};
+use iced::widget::{
+    Column, Row, button, column, container, pick_list, row, slider, text, text_editor, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
 use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_strong, styles};
 
@@ -10,6 +12,8 @@ pub const COLOR_MUTED_DARK: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 
 pub const COLOR_SEG_BG: Color = Color::from_rgb(27.0 / 255.0, 27.0 / 255.0, 27.0 / 255.0);
 pub const COLOR_SEG_ACTIVE: Color = Color::from_rgb(41.0 / 255.0, 32.0 / 255.0, 24.0 / 255.0);
 pub const COLOR_COMPACT_BTN: Color = Color::from_rgb(82.0 / 255.0, 82.0 / 255.0, 82.0 / 255.0);
+
+const COLOR_EDITOR_FOCUS: Color = Color::from_rgb(37.0 / 255.0, 37.0 / 255.0, 37.0 / 255.0);
 
 pub const FONT_BOLD: Font = Font {
     weight: iced::font::Weight::Bold,
@@ -501,4 +505,54 @@ pub fn status_dot<'a, M: 'a>(active: bool) -> Element<'a, M> {
             ..container::Style::default()
         })
         .into()
+}
+
+pub fn neu_slider(_theme: &iced::Theme, status: slider::Status) -> slider::Style {
+    let hovered = !matches!(status, slider::Status::Active);
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(ThemeTokens::TEXT),
+                Background::Color(COLOR_COMPACT_BTN),
+            ),
+            width: 4.0,
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 6.0 },
+            background: Background::Color(if hovered {
+                ThemeTokens::ACCENT
+            } else {
+                ThemeTokens::TEXT
+            }),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// Borderless editor that only shows a background while it has the focus.
+pub fn segment_editor(_theme: &iced::Theme, status: text_editor::Status) -> text_editor::Style {
+    let focused = matches!(status, text_editor::Status::Focused);
+    text_editor::Style {
+        background: Background::Color(if focused {
+            COLOR_EDITOR_FOCUS
+        } else {
+            Color::TRANSPARENT
+        }),
+        border: Border {
+            radius: 5.0.into(),
+            ..Border::default()
+        },
+        icon: ThemeTokens::MUTED,
+        placeholder: ThemeTokens::MUTED,
+        value: ThemeTokens::TEXT,
+        selection: Color {
+            a: 0.35,
+            ..ThemeTokens::ACCENT
+        },
+    }
 }

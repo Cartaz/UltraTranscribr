@@ -1,15 +1,12 @@
-//! Native Wayland `zwlr_layer_shell_v1` DictationOverlay pill (`460×76`)
-//! using `smithay-client-toolkit` + `tiny-skia`.
-//!
-//! Genuinely non-focus-stealing (`KeyboardInteractivity::None`) and click-through
-//! (empty `wl_region` input region). Spawned ONLY while dictation is active and
-//! torn down on release -> 0 bytes RAM at rest!
+//! Dictation pill on a layer-shell surface: it never takes the focus and clicks pass through it.
+//! Alive only while dictation is.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -24,43 +21,97 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
     registry_handlers,
 };
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
 const PILL_W: u32 = 460;
 const PILL_H: u32 = 76;
+const ACCENT: cosmic_text::Color = cosmic_text::Color::rgb(255, 102, 0);
+const PRIMARY: cosmic_text::Color = cosmic_text::Color::rgb(225, 225, 225);
+const BOTTOM_MARGIN: i32 = 48;
+const TEXT_X: f32 = 52.0;
+const TEXT_W: f32 = 330.0;
 
-pub struct DictationOverlayHandle {
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+/// Second line of the pill.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OverlayText {
+    line: String,
+    error: bool,
 }
 
-impl DictationOverlayHandle {
-    pub fn show() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("ut-dictation-overlay".to_string())
-            .spawn(move || {
-                if let Err(e) = run_overlay_loop(stop_t) {
-                    tracing::debug!("DictationOverlay SCTK non disponibile: {e}");
-                }
-            })
-            .ok();
-        Self { stop, thread }
+impl OverlayText {
+    pub fn status(line: &str) -> Self {
+        Self {
+            line: line.to_string(),
+            error: false,
+        }
     }
 
-    pub fn hide(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
+    /// The last words heard, which are the ones still changing.
+    pub fn preview(text: &str) -> Self {
+        Self {
+            line: tail(text, 46),
+            error: false,
+        }
+    }
+
+    pub fn error(message: &str) -> Self {
+        Self {
+            line: message.to_string(),
+            error: true,
         }
     }
 }
 
-impl Drop for DictationOverlayHandle {
+fn tail(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let kept: String = text.chars().skip(count - max_chars).collect();
+    // Start at a word boundary.
+    let start = kept.find(' ').map_or(0, |i| i + 1);
+    format!("…{}", &kept[start..])
+}
+
+pub struct DictationOverlay {
+    stop: Arc<AtomicBool>,
+    text: Arc<Mutex<OverlayText>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl DictationOverlay {
+    pub fn show() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let text = Arc::new(Mutex::new(OverlayText::default()));
+        let (stop_t, text_t) = (Arc::clone(&stop), Arc::clone(&text));
+        let thread = thread::Builder::new()
+            .name("ut-dictation-overlay".to_string())
+            .spawn(move || {
+                if let Err(e) = run_overlay_loop(&stop_t, text_t) {
+                    tracing::debug!("Overlay dettatura non disponibile: {e}");
+                }
+            })
+            .ok();
+        Self { stop, text, thread }
+    }
+
+    pub fn set_text(&self, text: OverlayText) {
+        if let Ok(mut current) = self.text.lock() {
+            *current = text;
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.text.lock().is_ok_and(|t| t.error)
+    }
+}
+
+impl Drop for DictationOverlay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.thread.take() {
@@ -78,6 +129,8 @@ struct OverlayState {
     configured: bool,
     closed: bool,
     started_at: Instant,
+    text: Arc<Mutex<OverlayText>>,
+    renderer: TextRenderer,
 }
 
 impl CompositorHandler for OverlayState {
@@ -181,7 +234,9 @@ impl OverlayState {
 
         let elapsed = self.started_at.elapsed().as_secs_f32();
         if let Some(mut pixmap) = Pixmap::new(PILL_W, PILL_H) {
-            render_dictation_pill(&mut pixmap, elapsed);
+            let text = self.text.lock().map(|t| t.clone()).unwrap_or_default();
+            render_pill(&mut pixmap, elapsed, text.error);
+            self.renderer.draw(&mut pixmap, &text);
             // Convert RGBA premultiplied to Wayland ARGB8888 (little-endian BGRA bytes)
             let src = pixmap.data();
             for (dst_px, src_px) in canvas
@@ -205,10 +260,74 @@ impl OverlayState {
     }
 }
 
-/// Renders the exact `DictationOverlay.qml` Dark Neumorphism pill:
-/// `#141414` rounded rect (radius 16) with `#ff6600` 1px border, orange indicator dot,
-/// and 5 animated vertical accent bars.
-fn render_dictation_pill(pixmap: &mut Pixmap, elapsed_s: f32) {
+/// Draws the two lines of the pill. The layer is rendered again only when the text changes.
+struct TextRenderer {
+    fonts: FontSystem,
+    glyphs: SwashCache,
+    drawn: Option<(OverlayText, Pixmap)>,
+}
+
+impl TextRenderer {
+    fn new() -> Self {
+        Self {
+            fonts: FontSystem::new(),
+            glyphs: SwashCache::new(),
+            drawn: None,
+        }
+    }
+
+    fn draw(&mut self, pixmap: &mut Pixmap, text: &OverlayText) {
+        if self.drawn.as_ref().is_none_or(|(t, _)| t != text) {
+            let Some(mut layer) = Pixmap::new(PILL_W, PILL_H) else {
+                return;
+            };
+            self.line(&mut layer, "Dettatura", 13.0, 18.0, Weight::BOLD, ACCENT);
+            self.line(&mut layer, &text.line, 12.0, 38.0, Weight::NORMAL, PRIMARY);
+            self.drawn = Some((text.clone(), layer));
+        }
+        if let Some((_, layer)) = &self.drawn {
+            pixmap.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn line(
+        &mut self,
+        layer: &mut Pixmap,
+        content: &str,
+        size: f32,
+        top: f32,
+        weight: Weight,
+        color: cosmic_text::Color,
+    ) {
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * 1.4));
+        buffer.set_wrap(&mut self.fonts, Wrap::None);
+        buffer.set_size(&mut self.fonts, Some(TEXT_W), Some(size * 1.4));
+        let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
+        buffer.set_text(&mut self.fonts, content, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer.draw(&mut self.fonts, &mut self.glyphs, color, |x, y, w, h, c| {
+            let (x, y) = (x as f32 + TEXT_X, y as f32 + top);
+            if c.a() == 0 || x + w as f32 > TEXT_X + TEXT_W {
+                return;
+            }
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(c.r(), c.g(), c.b(), c.a()));
+            if let Some(rect) = Rect::from_xywh(x, y, w as f32, h as f32) {
+                layer.fill_rect(rect, &paint, Transform::identity(), None);
+            }
+        });
+    }
+}
+
+/// Dark rounded pill with the listening dot and, unless it shows an error, animated bars.
+fn render_pill(pixmap: &mut Pixmap, elapsed_s: f32, error: bool) {
     let margin = 10.0f32;
     let x = margin;
     let y = margin;
@@ -246,7 +365,9 @@ fn render_dictation_pill(pixmap: &mut Pixmap, elapsed_s: f32) {
         );
     }
 
-    // 5 animated accent equalizer bars on the right side
+    if error {
+        return;
+    }
     for i in 0..5usize {
         let phase = elapsed_s * (3.8 + i as f32 * 0.45) + i as f32 * 0.9;
         let bar_h = 7.0 + ((phase.sin() * 0.5 + 0.5) * 15.0);
@@ -275,7 +396,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.finish()
 }
 
-fn run_overlay_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
+fn run_overlay_loop(stop: &AtomicBool, text: Arc<Mutex<OverlayText>>) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
     let (globals, mut event_queue) = registry_queue_init(&conn).map_err(|e| e.to_string())?;
     let qh = event_queue.handle();
@@ -297,8 +418,8 @@ fn run_overlay_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
         Some("ultratranscribr-dictation"),
         None,
     );
-    layer.set_anchor(Anchor::TOP);
-    layer.set_margin(28, 0, 0, 0);
+    layer.set_anchor(Anchor::BOTTOM);
+    layer.set_margin(0, 0, BOTTOM_MARGIN, 0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.set_size(PILL_W, PILL_H);
     layer.commit();
@@ -314,6 +435,8 @@ fn run_overlay_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
         configured: false,
         closed: false,
         started_at: Instant::now(),
+        text,
+        renderer: TextRenderer::new(),
     };
 
     while !stop.load(Ordering::Relaxed) && !state.closed {
@@ -325,4 +448,25 @@ fn run_overlay_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
         thread::sleep(Duration::from_millis(33));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_the_last_words() {
+        assert_eq!(tail("breve", 10), "breve");
+        assert_eq!(tail("una frase piuttosto lunga", 12), "…lunga");
+        assert_eq!(tail("parolalunghissima", 5), "…ssima");
+    }
+
+    #[test]
+    fn the_pill_draws_text_inside_its_bounds() {
+        let mut pixmap = Pixmap::new(PILL_W, PILL_H).unwrap();
+        TextRenderer::new().draw(&mut pixmap, &OverlayText::status(&"W".repeat(200)));
+        let lit = |x: u32| (0..PILL_H).any(|y| pixmap.pixel(x, y).unwrap().alpha() > 0);
+        assert!((TEXT_X as u32..PILL_W).any(lit));
+        assert!(!((TEXT_X + TEXT_W) as u32 + 1..PILL_W).any(lit));
+    }
 }

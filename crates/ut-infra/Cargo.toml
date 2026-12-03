@@ -5,11 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-claxon.workspace = true
-flacenc.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
-libc.workspace = true
 libpulse-binding.workspace = true
 libpulse-simple-binding.workspace = true
 reqwest.workspace = true
@@ -18,7 +15,6 @@ serde_json.workspace = true
 sha2.workspace = true
 suite-platform.workspace = true
 suite-process.workspace = true
-symphonia.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -103,6 +103,8 @@ pub fn normalize_segments(segments: &[TranscriptSegment]) -> Vec<TranscriptSegme
     result
 }
 
+const CUTOFF_EPSILON_S: f64 = 0.001;
+
 /// Globalizes chunk-local timestamps and trims overlap prefix strictly at whole-word
 /// boundaries (never splitting inside a BPE subword), matching
 /// `FileTranscriberThread._normalize_chunk_segments`.
@@ -119,7 +121,7 @@ pub fn normalize_chunk_segments(
         }
         let mut start = (raw.start.max(0.0) + chunk_offset_s).max(0.0);
         let end = (raw.end.max(raw.start) + chunk_offset_s).max(start);
-        if end <= committed_before_s && committed_before_s > 0.0 {
+        if end <= committed_before_s + CUTOFF_EPSILON_S && committed_before_s > 0.0 {
             continue;
         }
         let mut final_text = text.to_string();
@@ -138,11 +140,11 @@ pub fn normalize_chunk_segments(
                 .collect();
 
             if committed_before_s > 0.0 && start < committed_before_s {
-                let (lex, warnings) = lexical_words(text, &shifted);
-                if warnings.is_empty() && !lex.is_empty() {
+                let (lex, _warnings) = lexical_words(text, &shifted);
+                if !lex.is_empty() {
                     let kept: Vec<_> = lex
                         .into_iter()
-                        .filter(|w| w.end > committed_before_s)
+                        .filter(|w| w.end > committed_before_s + CUTOFF_EPSILON_S)
                         .collect();
                     if kept.is_empty() {
                         continue;
@@ -167,7 +169,7 @@ pub fn normalize_chunk_segments(
                     start = start.max(committed_before_s);
                     final_words = shifted
                         .into_iter()
-                        .filter(|w| w.end > committed_before_s)
+                        .filter(|w| w.end > committed_before_s + CUTOFF_EPSILON_S)
                         .collect();
                 }
             } else {
@@ -185,11 +187,28 @@ pub fn normalize_chunk_segments(
             end: end.max(start),
             text: final_text,
             words: final_words,
-            quality_issues: raw.quality_issues.clone(),
+            quality_issues: raw
+                .quality_issues
+                .as_ref()
+                .map(|issues| shift_issues(issues, chunk_offset_s)),
             quality_recovery: raw.quality_recovery.clone(),
         });
     }
     normalize_segments(&out)
+}
+
+fn shift_issues(issues: &Value, offset_s: f64) -> Value {
+    let mut shifted = issues.clone();
+    for issue in shifted.as_array_mut().into_iter().flatten() {
+        for key in ["start", "end"] {
+            if let Some(value) = issue.get_mut(key)
+                && let Some(seconds) = value.as_f64()
+            {
+                *value = Value::from(seconds + offset_s);
+            }
+        }
+    }
+    shifted
 }
 
 pub fn render_srt(segments: &[TranscriptSegment]) -> String {

@@ -1,15 +1,15 @@
-//! Logs & Audio Diagnostics page (`LogsPage.qml` 1:1 port).
+//! Application log and audio diagnostics.
 
 use iced::widget::{checkbox, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Padding};
-use suite_ui::{ThemeTokens, neu_inset};
+use suite_ui::{ThemeTokens, neu_inset, styles};
 
 use crate::state::{AppState, Message};
 use crate::widgets::{COLOR_MUTED_DARK, FONT_MONO, card, card_head, help_text, neu_btn};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let auto_scroll = checkbox("Auto-scroll", state.log_auto_scroll)
-        .on_toggle(Message::LogsToggleAutoScroll)
+        .on_toggle(Message::LogsAutoScroll)
         .text_size(12)
         .size(14);
 
@@ -40,7 +40,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                         false,
                         true,
                         false,
-                        Some(Message::CopyText(state.log_text.clone())),
+                        Some(Message::Copy(state.log_text.clone())),
                     ),
                 ],
             ),
@@ -50,6 +50,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                         .padding(Padding::from([10, 12]))
                         .width(Length::Fill),
                 )
+                .anchor_y(if state.log_auto_scroll {
+                    scrollable::Anchor::End
+                } else {
+                    scrollable::Anchor::Start
+                })
+                .style(styles::neu_scrollbar)
                 .height(Length::Fill)
                 .width(Length::Fill),
             )
@@ -61,16 +67,16 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill),
     )
-    .height(Length::Fixed(352.0));
+    .height(Length::Fill);
 
-    let diag_content: Element<'_, Message> = if state.diagnostics_text.trim().is_empty() {
+    let diag_content: Element<'_, Message> = if state.diagnostics.trim().is_empty() {
         text("")
             .size(12)
             .font(FONT_MONO)
             .color(COLOR_MUTED_DARK)
             .into()
     } else {
-        text(&state.diagnostics_text)
+        text(&state.diagnostics)
             .size(12)
             .font(FONT_MONO)
             .color(ThemeTokens::TEXT)
@@ -111,7 +117,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .height(Length::Fill),
     )
     .width(Length::Fixed(300.0))
-    .height(Length::Fixed(352.0));
+    .height(Length::Fill);
 
     container(
         row![container(logs_card).width(Length::Fill), diagnostics_card,]

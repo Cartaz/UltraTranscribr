@@ -1,21 +1,17 @@
-//! Crash-resistant PCM16 append-only journal & pure-Rust streaming FLAC finalizer
-//! matching `core/microphone_recording.py` and §5.7 invariants.
+//! Crash-resistant PCM16 append-only journal with streaming, lossless FLAC finalization.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use flacenc::bitsink::ByteSink;
-use flacenc::component::BitRepr;
-use flacenc::config::Encoder as FlacConfig;
-use flacenc::error::Verify;
-use flacenc::source::MemSource;
 use serde_json::json;
 use suite_platform::FileLock;
 use ut_core::audio_math::pcm_f32_to_i16_le;
 use ut_core::constants::ProcessDefaults;
 use ut_core::models::RecordingInfo;
+
+use crate::media::{encode_pcm16_file_to_flac, recording_info};
 
 struct RecorderState {
     handle: Option<File>,
@@ -134,7 +130,7 @@ impl MicrophoneRecorder {
             let mut st = self.state.lock().map_err(|_| "lock poisoned".to_string())?;
             if st.closed {
                 return if self.final_path.is_file() {
-                    Ok(Some(info_from_flac(&self.final_path, self.sample_rate)?))
+                    Ok(Some(recording_info(&self.final_path)?))
                 } else {
                     Ok(None)
                 };
@@ -149,10 +145,12 @@ impl MicrophoneRecorder {
         if samples == 0 || !self.part_path.is_file() {
             let _ = fs::remove_file(&self.part_path);
             let _ = fs::remove_file(format_meta_path(&self.part_path));
+            let _ = fs::remove_file(journal_lock_path(&self.part_path));
             return Ok(None);
         }
         let info =
             finalize_partial_unlocked(&self.part_path, Some(&self.final_path), self.sample_rate)?;
+        let _ = fs::remove_file(journal_lock_path(&self.part_path));
         Ok(Some(info))
     }
 
@@ -166,6 +164,14 @@ impl MicrophoneRecorder {
         }
     }
 
+    /// Drops a recording that never became useful (its capture could not start).
+    pub fn discard(&self) {
+        self.abandon();
+        let _ = fs::remove_file(&self.part_path);
+        let _ = fs::remove_file(format_meta_path(&self.part_path));
+        let _ = fs::remove_file(journal_lock_path(&self.part_path));
+    }
+
     pub fn finalize_partial(
         part_path: &Path,
         final_path: Option<&Path>,
@@ -173,7 +179,9 @@ impl MicrophoneRecorder {
     ) -> Result<RecordingInfo, String> {
         let _lock = FileLock::try_acquire(&journal_lock_path(part_path))
             .map_err(|e| format!("journal occupato: {e}"))?;
-        finalize_partial_unlocked(part_path, final_path, sample_rate)
+        let info = finalize_partial_unlocked(part_path, final_path, sample_rate)?;
+        let _ = fs::remove_file(journal_lock_path(part_path));
+        Ok(info)
     }
 
     pub fn recover_orphaned(root: &Path) -> Vec<RecordingInfo> {
@@ -238,8 +246,7 @@ fn finalize_partial_unlocked(
     if size < 2 {
         return Err("journal audio vuoto".to_string());
     }
-    let usable_bytes = (size - (size % 2)) as usize;
-    let total_samples = usable_bytes / 2;
+    let total_samples = size / 2;
 
     let target = match final_path {
         Some(p) => p.to_path_buf(),
@@ -257,19 +264,7 @@ fn finalize_partial_unlocked(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    // Read PCM16 samples and encode lossless FLAC via pure-Rust `flacenc`.
-    let mut pcm_bytes = vec![0u8; usable_bytes];
-    {
-        let mut f = File::open(part).map_err(|e| e.to_string())?;
-        f.read_exact(&mut pcm_bytes).map_err(|e| e.to_string())?;
-    }
-    let (chunks, _) = pcm_bytes.as_chunks::<2>();
-    let samples_i32: Vec<i32> = chunks
-        .iter()
-        .map(|&[lo, hi]| i16::from_le_bytes([lo, hi]) as i32)
-        .collect();
-
-    encode_i32_mono_flac(&samples_i32, sample_rate, &target)?;
+    encode_pcm16_file_to_flac(part, sample_rate, &target)?;
 
     let _ = fs::remove_file(part);
     let _ = fs::remove_file(meta_path);
@@ -280,79 +275,6 @@ fn finalize_partial_unlocked(
         duration_s: total_samples as f64 / sample_rate as f64,
         size_bytes: flac_size,
         sample_rate,
-        channels: 1,
-        format: "flac".to_string(),
-    })
-}
-
-/// Encodes mono 16-bit PCM samples (`i32` in `-32768..=32767`) into a valid lossless FLAC file
-/// atomically via `.tmp` + `fsync` + `rename`.
-pub fn encode_i32_mono_flac(
-    samples: &[i32],
-    sample_rate: u32,
-    target: &Path,
-) -> Result<(), String> {
-    let config = FlacConfig::default()
-        .into_verified()
-        .map_err(|(_, e)| format!("config FLAC non valida: {e:?}"))?;
-    let source = MemSource::from_samples(samples, 1, 16, sample_rate as usize);
-    let flac_stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-        .map_err(|e| format!("encoding FLAC fallito: {e:?}"))?;
-
-    let mut sink = ByteSink::new();
-    flac_stream
-        .write(&mut sink)
-        .map_err(|e| format!("serializzazione FLAC fallita: {e:?}"))?;
-    suite_platform::atomic_write_bytes(target, sink.as_slice(), 0o644)
-        .map_err(|e| format!("scrittura FLAC fallita: {e}"))
-}
-
-/// Decodes a mono FLAC file into `Vec<f32>` + sample rate via pure-Rust `claxon`.
-pub fn decode_flac_f32(path: &Path) -> Result<(Vec<f32>, u32), String> {
-    let mut reader = claxon::FlacReader::open(path).map_err(|e| format!("lettura FLAC: {e}"))?;
-    let info = reader.streaminfo();
-    let sr = info.sample_rate;
-    let channels = info.channels.max(1) as usize;
-    let scale = (1u64 << (info.bits_per_sample.saturating_sub(1))) as f32;
-
-    let mut out = Vec::with_capacity(info.samples.unwrap_or(0) as usize);
-    if channels == 1 {
-        for sample in reader.samples() {
-            let s = sample.map_err(|e| format!("campione FLAC: {e}"))?;
-            out.push((s as f32 / scale).clamp(-1.0, 1.0));
-        }
-    } else {
-        let mut acc = 0.0f32;
-        let mut ch = 0usize;
-        for sample in reader.samples() {
-            let s = sample.map_err(|e| format!("campione FLAC: {e}"))?;
-            acc += s as f32 / scale;
-            ch += 1;
-            if ch == channels {
-                out.push((acc / channels as f32).clamp(-1.0, 1.0));
-                acc = 0.0;
-                ch = 0;
-            }
-        }
-    }
-    Ok((out, sr))
-}
-
-fn info_from_flac(path: &Path, fallback_sr: u32) -> Result<RecordingInfo, String> {
-    let size_bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
-    let (duration_s, sr) = match claxon::FlacReader::open(path) {
-        Ok(r) => {
-            let i = r.streaminfo();
-            let dur = i.samples.unwrap_or(0) as f64 / i.sample_rate.max(1) as f64;
-            (dur, i.sample_rate)
-        }
-        Err(_) => (0.0, fallback_sr),
-    };
-    Ok(RecordingInfo {
-        path: path.to_string_lossy().into_owned(),
-        duration_s,
-        size_bytes,
-        sample_rate: sr,
         channels: 1,
         format: "flac".to_string(),
     })

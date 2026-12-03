@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use suite_platform::atomic_write_bytes;
@@ -14,7 +15,7 @@ use ut_core::models::{
     TranscriptSession, TranscriptSessionSummary, clean_session_name, parse_timestamp,
     session_title, validate_session_id,
 };
-use ut_core::transcript_export::{TranscriptSegment, normalize_segments, render_export};
+use ut_core::transcript_export::{TranscriptSegment, normalize_segments};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub struct RecoveryAudioEntry {
 pub struct TranscriptHistoryStore {
     root: PathBuf,
     index: RwLock<HashMap<String, IndexedEntry>>,
+    /// Serializes every read-modify-write cycle on session files.
+    write_lock: Mutex<()>,
 }
 
 impl TranscriptHistoryStore {
@@ -43,11 +46,12 @@ impl TranscriptHistoryStore {
         Self {
             root,
             index: RwLock::new(HashMap::new()),
+            write_lock: Mutex::new(()),
         }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    fn exclusive(&self) -> MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn create_session(
@@ -93,6 +97,7 @@ impl TranscriptHistoryStore {
         if addition.is_empty() {
             return Ok(());
         }
+        let _guard = self.exclusive();
         let mut session = self.read_session_required(session_id)?;
         if session.text.trim().is_empty() {
             session.text = addition.to_string();
@@ -112,6 +117,7 @@ impl TranscriptHistoryStore {
         if additions.is_empty() {
             return Ok(());
         }
+        let _guard = self.exclusive();
         let mut session = self.read_session_required(session_id)?;
         session.segments.extend(additions);
         session.segments = normalize_segments(&session.segments);
@@ -129,6 +135,7 @@ impl TranscriptHistoryStore {
         if key.is_empty() {
             return Err("profilo post-processing non valido".to_string());
         }
+        let _guard = self.exclusive();
         let mut session = self.read_session_required(session_id)?;
         session.derived_outputs.insert(key, text.to_string());
         session.updated_at = utc_now_iso();
@@ -137,6 +144,7 @@ impl TranscriptHistoryStore {
 
     pub fn set_name(&self, session_id: &str, name: &str) -> Result<String, String> {
         let cleaned = clean_session_name(name)?;
+        let _guard = self.exclusive();
         let mut session = self.read_session_required(session_id)?;
         session.name = cleaned.clone();
         session.updated_at = utc_now_iso();
@@ -145,6 +153,7 @@ impl TranscriptHistoryStore {
     }
 
     pub fn set_status(&self, session_id: &str, status: &str, terminal: bool) -> Result<(), String> {
+        let _guard = self.exclusive();
         let mut session = self.read_session_required(session_id)?;
         let now = utc_now_iso();
         session.status = status.to_string();
@@ -160,24 +169,36 @@ impl TranscriptHistoryStore {
     }
 
     pub fn read_quality_issues(&self, session_id: &str) -> Vec<Value> {
-        let Ok(path) = self.quality_path(session_id) else {
-            return Vec::new();
-        };
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default()
+        [
+            self.quality_path(session_id),
+            self.misplaced_quality_path(session_id),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter_map(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .flatten()
+        .collect()
     }
 
     pub fn append_quality_issues(&self, session_id: &str, issues: &[Value]) -> Result<(), String> {
         if issues.is_empty() {
             return Ok(());
         }
+        let _guard = self.exclusive();
+        self.read_session_required(session_id)?;
         let mut existing = self.read_quality_issues(session_id);
         existing.extend(issues.iter().cloned());
         let path = self.quality_path(session_id)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         let bytes = serde_json::to_vec_pretty(&existing).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&path, &bytes, 0o600).map_err(|e| e.to_string())
+        atomic_write_bytes(&path, &bytes, 0o600).map_err(|e| e.to_string())?;
+        if let Ok(old) = self.misplaced_quality_path(session_id) {
+            let _ = fs::remove_file(old);
+        }
+        Ok(())
     }
 
     pub fn list_recent(&self, limit: usize) -> Vec<TranscriptSessionSummary> {
@@ -217,9 +238,13 @@ impl TranscriptHistoryStore {
         if !path.exists() {
             return Ok(false);
         }
+        let _guard = self.exclusive();
         fs::remove_file(&path).map_err(|e| e.to_string())?;
-        if let Ok(qpath) = self.quality_path(session_id) {
-            let _ = fs::remove_file(qpath);
+        for quality in [
+            self.quality_path(session_id)?,
+            self.misplaced_quality_path(session_id)?,
+        ] {
+            let _ = fs::remove_file(quality);
         }
         if let Ok(mut guard) = self.index.write() {
             guard.remove(session_id);
@@ -227,91 +252,30 @@ impl TranscriptHistoryStore {
         Ok(true)
     }
 
-    pub fn export_session(
-        &self,
-        session_id: &str,
-        target_path: &Path,
-        format_name: &str,
-        profile: &str,
-    ) -> Result<PathBuf, String> {
-        let fmt = format_name
-            .trim()
-            .to_ascii_lowercase()
-            .trim_start_matches('.')
-            .to_string();
-        if !matches!(fmt.as_str(), "txt" | "srt") {
-            return Err(format!("formato export non supportato: {format_name}"));
-        }
-        let session = self.read_session_required(session_id)?;
-        let profile_key = profile.trim().to_ascii_lowercase();
-        let selected_text = if profile_key.is_empty() || profile_key == "raw" {
-            session.text.as_str()
-        } else {
-            session
-                .derived_outputs
-                .get(&profile_key)
-                .map(String::as_str)
-                .ok_or_else(|| format!("profilo non generato: {profile_key}"))?
-        };
-        let content = render_export(selected_text, &session.segments, &fmt)?;
-        let mut target = target_path.to_path_buf();
-        let has_ext = target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case(&fmt));
-        if !has_ext {
-            target.set_extension(&fmt);
-        }
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.is_dir()
-        {
-            return Err(format!(
-                "directory di destinazione non trovata: {}",
-                parent.display()
-            ));
-        }
-        atomic_write_bytes(&target, content.as_bytes(), 0o644).map_err(|e| e.to_string())?;
-        Ok(target)
-    }
-
-    pub fn prune_older_than(&self, retention_days: u32) -> usize {
+    /// Sessions past the retention window; the caller deletes each with its own audio.
+    pub fn expired_sessions(&self, retention_days: u32) -> Vec<TranscriptSession> {
         if retention_days == 0 {
-            return 0;
+            return Vec::new();
         }
         let cutoff = Timestamp::now() - SignedDuration::from_hours((retention_days as i64) * 24);
         let Ok(entries) = fs::read_dir(&self.root) else {
-            return 0;
+            return Vec::new();
         };
-        let mut deleted = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_session_json(&path) {
-                continue;
-            }
-            let Ok(session) = read_session_path(&path) else {
-                continue;
-            };
-            let ts = session
-                .ended_at
-                .as_deref()
-                .and_then(parse_timestamp)
-                .or_else(|| parse_timestamp(&session.updated_at))
-                .or_else(|| parse_timestamp(&session.started_at));
-            if let Some(ts) = ts
-                && ts < cutoff
-                && fs::remove_file(&path).is_ok()
-            {
-                if let Ok(qpath) = self.quality_path(&session.id) {
-                    let _ = fs::remove_file(qpath);
-                }
-                if let Ok(mut guard) = self.index.write() {
-                    guard.remove(&session.id);
-                }
-                deleted += 1;
-            }
-        }
-        deleted
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| is_session_json(p))
+            .filter_map(|p| read_session_path(&p).ok())
+            .filter(|session| {
+                session
+                    .ended_at
+                    .as_deref()
+                    .and_then(parse_timestamp)
+                    .or_else(|| parse_timestamp(&session.updated_at))
+                    .or_else(|| parse_timestamp(&session.started_at))
+                    .is_some_and(|ts| ts < cutoff)
+            })
+            .collect()
     }
 
     pub fn migrate_legacy_session_names(&self, legacy_path: &Path) -> usize {
@@ -365,8 +329,22 @@ impl TranscriptHistoryStore {
             };
             if name.starts_with("recovery-") && name.ends_with(".wav") && path.is_file() {
                 let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let when = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| Timestamp::try_from(t).ok())
+                    .map(|t| {
+                        t.to_zoned(TimeZone::system())
+                            .strftime("%d/%m/%Y %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| name.to_string());
                 items.push(RecoveryAudioEntry {
-                    display_name: format!("{name} ({:.1} KiB)", size_bytes as f64 / 1024.0),
+                    display_name: format!(
+                        "Audio Live · {when} · Recuperabile ({:.1} MB)",
+                        size_bytes as f64 / 1_000_000.0
+                    ),
                     name: name.to_string(),
                     path,
                     size_bytes,
@@ -375,6 +353,21 @@ impl TranscriptHistoryStore {
         }
         items.sort_by(|a, b| b.name.cmp(&a.name));
         items
+    }
+
+    /// Accepts only recovery files that live directly in the cache directory.
+    pub fn resolve_recovery_audio(path: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+        let resolved =
+            fs::canonicalize(path).map_err(|_| "recovery audio non trovato".to_string())?;
+        let root = fs::canonicalize(cache_dir).map_err(|e| e.to_string())?;
+        let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if resolved.parent() != Some(root.as_path())
+            || !name.starts_with("recovery-")
+            || !name.ends_with(".wav")
+        {
+            return Err("percorso recovery non valido".to_string());
+        }
+        Ok(resolved)
     }
 
     fn refresh_index(&self) {
@@ -436,6 +429,12 @@ impl TranscriptHistoryStore {
     }
 
     fn quality_path(&self, session_id: &str) -> Result<PathBuf, String> {
+        let safe = validate_session_id(session_id)?;
+        Ok(self.root.join("quality").join(format!("{safe}.json")))
+    }
+
+    /// Location used by the first Rust builds; still read, moved on the next write.
+    fn misplaced_quality_path(&self, session_id: &str) -> Result<PathBuf, String> {
         let safe = validate_session_id(session_id)?;
         Ok(self.root.join(format!("{safe}.quality.json")))
     }

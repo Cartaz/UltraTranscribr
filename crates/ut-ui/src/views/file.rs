@@ -1,28 +1,30 @@
-//! File transcription page matching `ui/qml/FilePage.qml`.
+//! File transcription page.
 
 use iced::widget::{Column, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, styles};
-use ut_core::languages::{LANGUAGES, language_name, status_name};
+use ut_core::languages::{LANGUAGES, language_name, model_name, status_name};
+use ut_infra::controller::FileJob;
 
 use crate::state::{AppState, ChoiceItem, Message};
 use crate::widgets::{
-    COLOR_MUTED_DARK, card, card_head, empty_state, field_label, help_text, neu_btn, neu_combo,
-    neu_field, neu_progress, neu_toggle,
+    COLOR_MUTED_DARK, FONT_BOLD, accent_help, card, card_head, empty_state, field_label, help_text,
+    neu_btn, neu_combo, neu_field, neu_progress, neu_toggle,
 };
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
-    let busy = state.controller.is_file_busy();
+    let busy = state.file.busy;
     let can_pick = !state.settings_dirty
         && !state.controller.is_meeting_busy()
+        && !state.controller.is_batch_busy()
         && state.controller.active_live_count() == 0;
 
-    let selection_display = if state.file_selected_paths.is_empty() {
+    let selection_display = if state.file_paths.is_empty() {
         String::new()
-    } else if state.file_selected_paths.len() == 1 {
-        state.file_selected_paths[0].to_string_lossy().into_owned()
+    } else if state.file_paths.len() == 1 {
+        state.file_paths[0].to_string_lossy().into_owned()
     } else {
-        format!("{} file selezionati", state.file_selected_paths.len())
+        format!("{} file selezionati", state.file_paths.len())
     };
 
     let lang_options: Vec<ChoiceItem> = LANGUAGES
@@ -81,16 +83,16 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 neu_toggle(
                     "Modalità musica",
                     None,
-                    state.file_song_mode,
-                    Some(Message::FileToggleSong(!state.file_song_mode)),
+                    state.file_song,
+                    Some(Message::FileToggleSong(!state.file_song)),
                 ),
                 neu_toggle(
                     "Isola voce",
                     None,
-                    state.file_isolate_vocals,
+                    state.file_isolate,
                     state
-                        .file_song_mode
-                        .then_some(Message::FileToggleIsolate(!state.file_isolate_vocals)),
+                        .file_song
+                        .then_some(Message::FileToggleIsolate(!state.file_isolate)),
                 ),
             ]
             .spacing(12),
@@ -100,14 +102,14 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     true,
                     false,
                     false,
-                    can_pick.then_some(Message::FileStartQueue),
+                    (can_pick && !state.file_paths.is_empty()).then_some(Message::FileEnqueue),
                 ),
                 neu_btn(
                     "Ferma",
                     false,
                     false,
                     false,
-                    busy.then_some(Message::FileCancelQueue),
+                    busy.then_some(Message::FileCancel),
                 ),
             ]
             .spacing(10),
@@ -115,49 +117,23 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(11),
     );
 
-    let completed_count = state
-        .file_queue
-        .iter()
-        .filter(|i| matches!(i.status.as_str(), "completed" | "error" | "cancelled"))
-        .count();
+    let jobs = &state.file.jobs;
+    let progress = state.file.active.as_ref().map_or(0, |j| j.progress);
     let queue_summary = format!(
         "{} · {} / {} file terminati",
-        status_name(&state.file_status),
-        completed_count,
-        state.file_queue.len()
+        status_name(state.file.active.as_ref().map_or("idle", |j| &j.status)),
+        jobs.iter().filter(|j| j.is_finished()).count(),
+        jobs.len()
     );
 
-    let queue_body: Element<'_, Message> = if state.file_queue.is_empty() {
+    let queue_body: Element<'_, Message> = if jobs.is_empty() {
         empty_state("Coda vuota.", 60.0)
     } else {
-        let mut qcol = Column::new().spacing(6).width(Length::Fill);
-        for item in &state.file_queue {
-            let fname = item
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file");
-            qcol = qcol.push(
-                neu_inset(
-                    row![
-                        text(fname)
-                            .size(13)
-                            .color(ThemeTokens::TEXT)
-                            .width(Length::Fill),
-                        help_text(format!(
-                            "{} · {}%",
-                            status_name(&item.status),
-                            item.progress
-                        )),
-                    ]
-                    .spacing(10)
-                    .padding(Padding::from([8, 12])),
-                )
-                .radius(ThemeTokens::SMALL_RADIUS)
-                .width(Length::Fill),
-            );
+        let mut list = Column::new().spacing(8).width(Length::Fill);
+        for job in jobs {
+            list = list.push(view_job(job));
         }
-        qcol.into()
+        list.into()
     };
 
     let queue_card = card(
@@ -171,22 +147,24 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                         false,
                         true,
                         false,
-                        Some(Message::FileClearFinished),
+                        jobs.iter()
+                            .any(FileJob::is_finished)
+                            .then_some(Message::FileClearFinished),
                     ),
                     neu_btn(
                         "Annulla coda",
                         false,
                         true,
                         false,
-                        busy.then_some(Message::FileCancelQueue),
+                        busy.then_some(Message::FileCancel),
                     ),
                 ],
             ),
             help_text(queue_summary),
             row![
                 field_label("File corrente"),
-                neu_progress(state.file_progress),
-                help_text(format!("{}%", state.file_progress)),
+                neu_progress(progress),
+                help_text(format!("{progress}%")),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -196,13 +174,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(10),
     );
 
-    let transcript_content: Element<'_, Message> = if state.file_text.is_empty() {
+    let transcript_content: Element<'_, Message> = if state.file.text.is_empty() {
         text("Il testo trascritto apparirà qui.")
             .size(14)
             .color(COLOR_MUTED_DARK)
             .into()
     } else {
-        text(state.file_text.as_str())
+        text(state.file.text.as_str())
             .size(14)
             .color(ThemeTokens::TEXT)
             .into()
@@ -219,7 +197,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                         false,
                         true,
                         false,
-                        Some(Message::CopyText(state.file_text.clone())),
+                        Some(Message::Copy(state.file.text.clone())),
                     ),
                     neu_btn(
                         "Pulisci",
@@ -236,8 +214,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                         .padding(14)
                         .width(Length::Fill)
                 )
+                .anchor_bottom()
                 .style(styles::neu_scrollbar)
-                .height(Length::Fixed(180.0))
+                .height(Length::Fixed(220.0))
                 .width(Length::Fill),
             )
             .radius(ThemeTokens::CONTROL_RADIUS)
@@ -260,5 +239,50 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .style(styles::neu_scrollbar)
     .width(Length::Fill)
     .height(Length::Fill)
+    .into()
+}
+
+fn view_job(job: &FileJob) -> Element<'_, Message> {
+    let name = job
+        .path
+        .file_name()
+        .map_or_else(|| job.path.to_string_lossy(), |n| n.to_string_lossy());
+    let detail = if job.error.is_empty() {
+        help_text(format!(
+            "{} · {} · {}",
+            status_name(&job.status),
+            language_name(&job.language),
+            model_name(&job.model)
+        ))
+    } else {
+        accent_help(job.error.clone())
+    };
+    neu_inset(
+        row![
+            column![
+                text(name.into_owned())
+                    .size(13)
+                    .font(FONT_BOLD)
+                    .color(ThemeTokens::TEXT),
+                detail,
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            container(neu_progress(job.progress)).width(Length::Fixed(150.0)),
+            help_text(format!("{}%", job.progress)),
+            neu_btn(
+                "Rimuovi",
+                false,
+                true,
+                false,
+                (job.status == "queued").then(|| Message::FileRemove(job.id.clone())),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([8, 12])),
+    )
+    .radius(ThemeTokens::SMALL_RADIUS)
+    .width(Length::Fill)
     .into()
 }

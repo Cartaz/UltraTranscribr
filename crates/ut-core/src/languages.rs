@@ -424,6 +424,20 @@ pub fn meeting_languages() -> Vec<LanguageOption> {
         .collect()
 }
 
+/// Canonical language code accepted by the meeting engine.
+pub fn meeting_language(value: &str) -> Result<String, String> {
+    let code = value.trim().to_ascii_lowercase();
+    let code = code.split('-').next().unwrap_or("").to_string();
+    if MEETING_LANGUAGE_CODES.contains(&code.as_str()) {
+        Ok(code)
+    } else {
+        Err(format!(
+            "Scegli una lingua supportata per la riunione: {}",
+            MEETING_LANGUAGE_CODES.join(", ")
+        ))
+    }
+}
+
 pub fn language_name(code: &str) -> &str {
     for opt in LANGUAGES {
         if opt.code == code {
@@ -474,6 +488,10 @@ pub fn status_name(value: &str) -> &str {
         "cancelled" => "Annullata",
         "cancelling" => "Annullamento",
         "interrupted" => "Interrotta",
+        "stopping" => "Arresto in corso",
+        "isolating" => "Isolamento dell'applicazione",
+        "preparing_file" => "Preparazione del file",
+        "preparing_models" => "Preparazione dei modelli",
         "draining" => "Completamento buffer",
         "preparing_backend" => "Preparazione backend",
         "isolating_vocals" => "Isolamento voce",

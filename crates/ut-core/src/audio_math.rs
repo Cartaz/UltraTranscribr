@@ -1,29 +1,6 @@
 //! Pure audio math: streaming & one-shot linear resampler, PCM16 conversion,
 //! RMS calculation, and multi-track time-aligned mixing matching Python.
 
-/// One-shot linear resampling preserving exact duration.
-pub fn resample_oneshot(audio: &[f32], orig_sr: u32, target_sr: u32) -> Result<Vec<f32>, String> {
-    if orig_sr == 0 || target_sr == 0 {
-        return Err("sample rate deve essere positivo".to_string());
-    }
-    if audio.is_empty() || orig_sr == target_sr {
-        return Ok(audio.to_vec());
-    }
-    let target_len =
-        (((audio.len() as f64) * (target_sr as f64) / (orig_sr as f64)).round() as usize).max(1);
-    let last_idx = (audio.len() - 1) as f64;
-    let ratio = orig_sr as f64 / target_sr as f64;
-    let mut out = Vec::with_capacity(target_len);
-    for i in 0..target_len {
-        let pos = (i as f64 * ratio).min(last_idx);
-        let lo = pos.floor() as usize;
-        let hi = (lo + 1).min(audio.len() - 1);
-        let frac = (pos - lo as f64) as f32;
-        out.push(audio[lo] + (audio[hi] - audio[lo]) * frac);
-    }
-    Ok(out)
-}
-
 /// Stateful streaming linear resampler preserving phase across blocks (zero drift).
 #[derive(Debug, Clone)]
 pub struct StreamingLinearResampler {
@@ -122,52 +99,6 @@ pub fn pcm_f32_to_i16_le(samples: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-pub fn pcm_i16_le_to_f32(bytes: &[u8]) -> Vec<f32> {
-    let (chunks, _) = bytes.as_chunks::<2>();
-    let mut out = Vec::with_capacity(chunks.len());
-    for &[lo, hi] in chunks {
-        let v = i16::from_le_bytes([lo, hi]);
-        out.push(v as f32 / 32768.0);
-    }
-    out
-}
-
-/// Mixes multiple time-aligned tracks (each `(samples, offset_s)`) by averaging
-/// across active contributors at each sample and clipping to `[-1.0, 1.0]`.
-pub fn mix_tracks_aligned(tracks: &[(&[f32], f64)], sample_rate: u32) -> Vec<f32> {
-    if tracks.is_empty() || sample_rate == 0 {
-        return Vec::new();
-    }
-    let offsets: Vec<usize> = tracks
-        .iter()
-        .map(|(_, off)| (off.max(0.0) * sample_rate as f64).round() as usize)
-        .collect();
-    let total_len = tracks
-        .iter()
-        .zip(offsets.iter())
-        .map(|((samples, _), &off)| off + samples.len())
-        .max()
-        .unwrap_or(0);
-    if total_len == 0 {
-        return Vec::new();
-    }
-
-    let mut sum = vec![0.0f32; total_len];
-    let mut active = vec![0u16; total_len];
-    for ((samples, _), &off) in tracks.iter().zip(offsets.iter()) {
-        for (i, &s) in samples.iter().enumerate() {
-            sum[off + i] += s;
-            active[off + i] = active[off + i].saturating_add(1);
-        }
-    }
-    for i in 0..total_len {
-        if active[i] > 0 {
-            sum[i] = (sum[i] / active[i] as f32).clamp(-1.0, 1.0);
-        }
-    }
-    sum
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,17 +113,5 @@ mod tests {
         }
         out.extend(r.flush());
         assert_eq!(out.len(), 16_000);
-    }
-
-    #[test]
-    fn mix_tracks_averages_active_contributors_only() {
-        let t1 = vec![0.8f32, 0.8, 0.8, 0.8];
-        let t2 = vec![0.2f32, 0.2];
-        let mixed = mix_tracks_aligned(&[(&t1, 0.0), (&t2, 0.5)], 4);
-        assert_eq!(mixed.len(), 4);
-        assert!((mixed[0] - 0.8).abs() < 1e-6);
-        assert!((mixed[1] - 0.8).abs() < 1e-6);
-        assert!((mixed[2] - 0.5).abs() < 1e-6);
-        assert!((mixed[3] - 0.5).abs() < 1e-6);
     }
 }

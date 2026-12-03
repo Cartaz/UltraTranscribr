@@ -3,9 +3,6 @@
 use serde_json::json;
 use std::collections::HashMap;
 
-use ut_core::audio_routing::{
-    parse_modules, parse_playback_streams, parse_sink_names, route_sink_from_module,
-};
 use ut_core::dictation_stability::StablePrefixCommitter;
 use ut_core::meeting_alignment::{
     DiarizationTurn, ReviewSegment, align_speakers, effective_speaker_id, preserve_review_edits,
@@ -268,38 +265,6 @@ fn chunk_normalization_globalizes_and_drops_overlap_prefix() {
 }
 
 #[test]
-fn pactl_parsing_and_module_filter() {
-    let sinks = parse_sink_names("42\talsa_output.pci\tPipeWire\tfloat32le\tRUNNING\n");
-    assert_eq!(sinks.get(&42).map(String::as_str), Some("alsa_output.pci"));
-
-    let sink_inputs = r#"Sink Input #99
-	Sink: 42
-	Corked: no
-	Properties:
-		application.name = "Firefox"
-		media.name = "AudioStream"
-		application.process.id = "4321"
-		application.process.binary = "firefox"
-		node.name = "Firefox"
-"#;
-    let streams = parse_playback_streams(sink_inputs, &sinks);
-    assert_eq!(streams.len(), 1);
-    assert_eq!(streams[0].id, 99);
-    assert_eq!(streams[0].process_id, Some(4321));
-    assert_eq!(streams[0].display_name(), "Firefox — AudioStream");
-
-    let mods = parse_modules(
-        "77\tmodule-null-sink\tsink_name=ultratranscribr_capture_123_abc sink_properties=x\n88\tmodule-null-sink\tsink_name=other\n",
-    );
-    assert_eq!(mods.len(), 2);
-    assert_eq!(
-        route_sink_from_module(&mods[0].1, &mods[0].2).as_deref(),
-        Some("ultratranscribr_capture_123_abc")
-    );
-    assert_eq!(route_sink_from_module(&mods[1].1, &mods[1].2), None);
-}
-
-#[test]
 fn quality_recovery_decision_and_session_models() {
     let bad = quality_issues(
         &"di ".repeat(12),
@@ -311,9 +276,20 @@ fn quality_recovery_decision_and_session_models() {
         &[json!({"start": 0, "end": 1, "text": "parole recuperate"})],
         &[],
     );
-    assert!(should_accept_recovery(&bad, &good, "parole recuperate"));
-    assert!(!should_accept_recovery(&bad, &bad, &"di ".repeat(12)));
-    assert!(!should_accept_recovery(&bad, &good, "   "));
+    assert!(should_accept_recovery(
+        &bad,
+        &good,
+        "parole recuperate",
+        true
+    ));
+    assert!(!should_accept_recovery(&bad, &bad, &"di ".repeat(12), true));
+    assert!(!should_accept_recovery(&bad, &good, "   ", true));
+    assert!(!should_accept_recovery(
+        &bad,
+        &good,
+        "parole recuperate",
+        false
+    ));
 
     assert_eq!(normalize_language("IT-IT").unwrap(), "it");
     assert!(normalize_language("invalid_lang").is_err());

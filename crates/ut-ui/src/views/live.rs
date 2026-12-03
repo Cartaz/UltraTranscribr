@@ -1,22 +1,22 @@
-//! Live transcription page matching `ui/qml/LivePage.qml` & `LiveSessionCard.qml`.
+//! Live transcription page.
 
-use iced::widget::{Column, column, container, row, scrollable, text};
+use iced::widget::{Column, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles};
 use ut_core::languages::{LANGUAGES, language_name, source_name, status_name};
+use ut_infra::controller::LiveSessionSnapshot;
 
 use crate::state::{AppState, ChoiceItem, Message};
 use crate::widgets::{
-    FONT_BOLD, card, card_head, empty_state, field_label, help_text, neu_btn, neu_combo,
+    accent_help, card, card_head, empty_state, field_label, help_text, neu_btn, neu_combo,
 };
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
-    let device_options = build_source_options(state);
+    let device_options = state.source_inputs(state.live_source);
     let selected_device = device_options
         .iter()
-        .find(|c| c.value == state.live_selected_input)
-        .cloned()
-        .or_else(|| device_options.first().cloned());
+        .find(|c| c.value == state.live_input)
+        .cloned();
 
     let lang_options: Vec<ChoiceItem> = LANGUAGES
         .iter()
@@ -30,7 +30,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let can_start = !state.settings_dirty
         && !state.controller.is_file_busy()
         && !state.controller.is_meeting_busy()
-        && (state.live_source != "application" || !state.live_selected_input.is_empty());
+        && !state.controller.is_batch_busy()
+        && (state.live_source != "application" || !state.live_input.is_empty());
 
     let source_tabs = row![
         neu_btn(
@@ -38,21 +39,21 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             state.live_source == "system",
             false,
             false,
-            Some(Message::LiveSetSource("system".into())),
+            Some(Message::LiveSetSource("system")),
         ),
         neu_btn(
             "Applicazione",
             state.live_source == "application",
             false,
             false,
-            Some(Message::LiveSetSource("application".into())),
+            Some(Message::LiveSetSource("application")),
         ),
         neu_btn(
             "Microfono",
             state.live_source == "microphone",
             false,
             false,
-            Some(Message::LiveSetSource("microphone".into())),
+            Some(Message::LiveSetSource("microphone")),
         ),
     ]
     .spacing(9);
@@ -107,8 +108,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             container(crate::widgets::neu_toggle(
                 "Salva registrazione",
                 None,
-                state.live_record_audio,
-                Some(Message::LiveToggleRecord(!state.live_record_audio)),
+                state.live_record,
+                Some(Message::LiveToggleRecord(!state.live_record)),
             ))
             .width(Length::Fixed(245.0)),
         );
@@ -148,96 +149,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     } else {
         let mut col = Column::new().spacing(12).width(Length::Fill);
         for sess in &state.live_sessions {
-            let title = if sess.source == "microphone" {
-                "Microfono".to_string()
-            } else if !sess.source_path.is_empty() {
-                sess.source_path.clone()
-            } else {
-                source_name(&sess.source).to_string()
-            };
-            let header = row![
-                neu_inset(
-                    container(
-                        text(title)
-                            .size(14)
-                            .font(FONT_BOLD)
-                            .color(ThemeTokens::TEXT)
-                    )
-                    .padding(Padding::from([8, 12]))
-                    .width(Length::Fill),
-                )
-                .radius(ThemeTokens::SMALL_RADIUS)
-                .width(Length::Fill),
-                help_text(status_name(&sess.status)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-
-            let transcript_box = neu_inset(
-                scrollable(
-                    container(
-                        text(if sess.text.is_empty() {
-                            "In attesa di parlato…"
-                        } else {
-                            sess.text.as_str()
-                        })
-                        .size(14)
-                        .color(ThemeTokens::TEXT),
-                    )
-                    .padding(12)
-                    .width(Length::Fill),
-                )
-                .style(styles::neu_scrollbar)
-                .height(Length::Fixed(270.0))
-                .width(Length::Fill),
-            )
-            .radius(ThemeTokens::CONTROL_RADIUS)
-            .width(Length::Fill);
-
-            let footer = row![
-                neu_btn(
-                    "Copia",
-                    false,
-                    true,
-                    false,
-                    Some(Message::CopyText(sess.text.clone())),
-                ),
-                neu_btn(
-                    "Termina e completa",
-                    false,
-                    true,
-                    false,
-                    (!sess.terminal).then(|| Message::LiveStopSession(sess.id.clone(), true)),
-                ),
-                neu_btn(
-                    "Ferma",
-                    false,
-                    true,
-                    false,
-                    (!sess.terminal).then(|| Message::LiveStopSession(sess.id.clone(), false)),
-                ),
-                neu_btn(
-                    "Rimuovi",
-                    false,
-                    true,
-                    false,
-                    sess.terminal
-                        .then(|| Message::LiveRemoveSession(sess.id.clone())),
-                ),
-            ]
-            .spacing(8);
-
-            let card_item = neu_raised_soft(
-                column![header, transcript_box, footer]
-                    .spacing(10)
-                    .width(Length::Fill),
-            )
-            .radius(ThemeTokens::CONTROL_RADIUS)
-            .padding(12)
-            .width(Length::Fill);
-
-            col = col.push(card_item);
+            col = col.push(view_session(state, sess));
         }
         scrollable(col)
             .style(styles::neu_scrollbar)
@@ -282,33 +194,101 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-pub fn build_source_options(state: &AppState) -> Vec<ChoiceItem> {
-    match state.live_source.as_str() {
-        "application" => {
-            if state.inventory.streams.is_empty() {
-                vec![ChoiceItem::new("", "Nessuna applicazione audio attiva")]
-            } else {
-                state
-                    .inventory
-                    .streams
-                    .iter()
-                    .map(|s| ChoiceItem::new(s.id.to_string(), s.display_name()))
-                    .collect()
-            }
-        }
-        "microphone" => {
-            let mut opts = vec![ChoiceItem::new("", "Rilevamento automatico")];
-            for m in &state.inventory.microphones {
-                opts.push(ChoiceItem::new(m.name.clone(), m.description.clone()));
-            }
-            opts
-        }
-        _ => {
-            let mut opts = vec![ChoiceItem::new("", "Rilevamento automatico")];
-            for m in &state.inventory.monitors {
-                opts.push(ChoiceItem::new(m.name.clone(), m.description.clone()));
-            }
-            opts
-        }
+fn view_session<'a>(state: &'a AppState, sess: &'a LiveSessionSnapshot) -> Element<'a, Message> {
+    let title = state.live_titles.get(&sess.id).unwrap_or(&sess.title);
+    let (edit_id, commit_id) = (sess.id.clone(), sess.id.clone());
+    let title_input = text_input(source_name(&sess.source), title)
+        .size(14)
+        .padding(Padding::from([8, 12]))
+        .style(styles::neu_text_input)
+        .on_input(move |v| Message::LiveEditTitle(edit_id.clone(), v))
+        .on_submit(Message::LiveCommitTitle(commit_id));
+    let header = row![
+        neu_inset(title_input)
+            .radius(ThemeTokens::SMALL_RADIUS)
+            .width(Length::Fill),
+        help_text(status_name(&sess.status)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut body = column![header].spacing(10).width(Length::Fill);
+    if !sess.error.is_empty() {
+        body = body.push(accent_help(sess.error.clone()));
     }
+    if sess.pending_audio_s > 0.05 {
+        let pending = format!("{:.1} s di audio in attesa", sess.pending_audio_s);
+        let mut line = row![if sess.buffer_level >= 100 {
+            accent_help(pending)
+        } else {
+            help_text(pending)
+        }]
+        .spacing(12);
+        if sess.spooled_chunks > 0 {
+            line = line.push(help_text("Conservato anche su disco"));
+        }
+        body = body.push(line);
+    }
+
+    let transcript = neu_inset(
+        scrollable(
+            container(
+                text(if sess.text.is_empty() {
+                    "In attesa di parlato…"
+                } else {
+                    sess.text.as_str()
+                })
+                .size(14)
+                .color(ThemeTokens::TEXT),
+            )
+            .padding(12)
+            .width(Length::Fill),
+        )
+        .anchor_bottom()
+        .style(styles::neu_scrollbar)
+        .height(Length::Fixed(230.0))
+        .width(Length::Fill),
+    )
+    .radius(ThemeTokens::CONTROL_RADIUS)
+    .width(Length::Fill);
+
+    let capturing = !sess.terminal && !matches!(sess.status.as_str(), "stopping" | "draining");
+    let footer = row![
+        neu_btn(
+            "Copia",
+            false,
+            true,
+            false,
+            (!sess.text.is_empty()).then(|| Message::Copy(sess.text.clone())),
+        ),
+        neu_btn(
+            "Termina e completa",
+            false,
+            true,
+            false,
+            capturing.then(|| Message::LiveStop(sess.id.clone(), true)),
+        ),
+        neu_btn(
+            "Ferma",
+            false,
+            true,
+            false,
+            (!sess.terminal).then(|| Message::LiveStop(sess.id.clone(), false)),
+        ),
+        neu_btn(
+            "Rimuovi",
+            false,
+            true,
+            false,
+            sess.terminal.then(|| Message::LiveRemove(sess.id.clone())),
+        ),
+    ]
+    .spacing(8);
+
+    neu_raised_soft(body.push(transcript).push(footer))
+        .radius(ThemeTokens::CONTROL_RADIUS)
+        .padding(12)
+        .width(Length::Fill)
+        .into()
 }

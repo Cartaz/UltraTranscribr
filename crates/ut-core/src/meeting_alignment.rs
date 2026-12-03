@@ -519,14 +519,6 @@ pub fn remap_speaker_ids(
         .collect()
 }
 
-pub fn stabilize_speaker_ids(
-    previous_segments: &[DiarizationTurn],
-    new_segments: &[DiarizationTurn],
-) -> Vec<DiarizationTurn> {
-    let mapping = build_speaker_id_mapping(previous_segments, new_segments);
-    remap_speaker_ids(new_segments, &mapping)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ReviewIdentity {
     Word(i64, i64, i64, String),
@@ -908,7 +900,8 @@ mod tests {
                 speaker_id: "SPEAKER_00".into(),
             },
         ];
-        let stabilized = stabilize_speaker_ids(&prev_diar, &new_diar);
+        let mapping = build_speaker_id_mapping(&prev_diar, &new_diar);
+        let stabilized = remap_speaker_ids(&new_diar, &mapping);
         assert_eq!(stabilized[0].speaker_id, "SPEAKER_00");
         assert_eq!(stabilized[1].speaker_id, "SPEAKER_01");
 

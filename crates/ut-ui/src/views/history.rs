@@ -1,16 +1,17 @@
-//! History & Recovery page (`HistoryPage.qml` 1:1 port).
+//! History and recovered audio.
 
 use iced::widget::{Column, button, column, container, row, scrollable, text};
 use iced::{Alignment, Border, Element, Length, Padding, Shadow};
-use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset};
-use ut_core::languages::language_name;
+use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, styles};
+use ut_core::languages::{language_name, model_name, source_name, status_name};
 use ut_core::models::session_title;
 use ut_core::transcript_postprocess::PROFILES;
 
-use crate::state::{AppState, ChoiceItem, ConfirmAction, Message, NavView};
+use crate::state::{AppState, ChoiceItem, ConfirmAction, Message, PlayerTarget};
+use crate::views::player;
 use crate::widgets::{
-    COLOR_MUTED_DARK, FONT_BOLD, card, card_head, empty_state, field_label, help_text, metric_row,
-    neu_btn, neu_combo, neu_field,
+    COLOR_MUTED_DARK, FONT_BOLD, accent_help, card, card_head, empty_state, field_label, help_text,
+    metric_row, neu_btn, neu_combo, neu_field,
 };
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -37,6 +38,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Length::Fill);
 
     scrollable(content)
+        .style(styles::neu_scrollbar)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -59,7 +61,7 @@ fn view_history_list_card(state: &AppState) -> Element<'_, Message> {
         container(neu_field(
             "Cerca…",
             &state.history_query,
-            Some(Message::HistorySearchChanged),
+            Some(Message::HistorySearch),
         ))
         .width(Length::Fixed(148.0)),
     ]
@@ -67,13 +69,16 @@ fn view_history_list_card(state: &AppState) -> Element<'_, Message> {
     .align_y(Alignment::Start)
     .width(Length::Fill);
 
-    let selected_id = state.selected_history.as_ref().map(|s| s.id.as_str());
+    let selected_id = state
+        .history_selected
+        .as_ref()
+        .map(|s| s.session.id.as_str());
 
-    let list_body: Element<'_, Message> = if state.history_list.is_empty() {
+    let list_body: Element<'_, Message> = if state.history.is_empty() {
         empty_state("Nessuna trascrizione salvata.", 120.0)
     } else {
         let mut items = Column::new().spacing(9).width(Length::Fill);
-        for rec in &state.history_list {
+        for rec in &state.history {
             let is_sel = selected_id == Some(rec.id.as_str());
             let title = if !rec.display_name.is_empty() {
                 rec.display_name.clone()
@@ -86,7 +91,7 @@ fn view_history_list_card(state: &AppState) -> Element<'_, Message> {
             };
             let meta = format!(
                 "{} · {}",
-                status_label(&rec.status),
+                status_name(&rec.status),
                 language_name(&rec.language)
             );
             let inner = column![
@@ -125,7 +130,8 @@ fn view_history_list_card(state: &AppState) -> Element<'_, Message> {
             );
         }
         scrollable(items)
-            .height(Length::Fixed(460.0))
+            .style(styles::neu_scrollbar)
+            .height(Length::Fixed(540.0))
             .width(Length::Fill)
             .into()
     };
@@ -136,100 +142,77 @@ fn view_history_list_card(state: &AppState) -> Element<'_, Message> {
 }
 
 fn view_history_detail_card(state: &AppState) -> Element<'_, Message> {
-    let sess = state.selected_history.as_ref();
-    let title_text = match sess {
-        Some(s) => session_title(s),
-        None => "Seleziona una trascrizione".to_string(),
+    let Some(selected) = &state.history_selected else {
+        return card(
+            column![
+                card_head(Some("SESSIONE"), "Seleziona una trascrizione", vec![]),
+                empty_state(
+                    "Il contenuto della sessione selezionata apparirà qui.",
+                    270.0
+                ),
+            ]
+            .spacing(10),
+        )
+        .height(Length::Fixed(640.0))
+        .into();
     };
-    let current_name = match sess {
-        Some(s) => session_title(s),
-        None => String::new(),
-    };
-    let has_sess = sess.is_some();
-    let can_rename = has_sess && state.history_name_input.trim() != current_name.as_str();
+    let sess = &selected.session;
+    let title = session_title(sess);
+    let renamed = !selected.name_input.trim().is_empty() && selected.name_input.trim() != title;
+    let content = selected.text();
+    let editing = state.review.id() == Some(sess.id.as_str()) && !state.review.is_settled();
 
-    let displayed_text = match sess {
-        Some(s) => {
-            if state.history_profile == "raw" {
-                s.text.clone()
-            } else {
-                s.derived_outputs
-                    .get(&state.history_profile)
-                    .cloned()
-                    .unwrap_or_else(|| s.text.clone())
-            }
-        }
-        None => String::new(),
-    };
-
-    let mut actions_row1 = row![
+    let actions = row![
         neu_btn(
             "Rinomina",
             false,
             true,
             false,
-            can_rename.then_some(Message::HistoryCommitRename),
+            renamed.then_some(Message::HistoryRename),
         ),
         neu_btn(
             "Copia",
             false,
             true,
             false,
-            has_sess.then(|| Message::CopyText(displayed_text.clone())),
+            (!content.is_empty()).then(|| Message::Copy(content.to_string())),
         ),
         neu_btn(
             "Esporta .txt",
             false,
             true,
             false,
-            has_sess.then(|| Message::HistoryExport("txt".to_string())),
+            Some(Message::HistoryExport("txt")),
         ),
         neu_btn(
             "Esporta .srt",
             false,
             true,
             false,
-            has_sess.then(|| Message::HistoryExport("srt".to_string())),
+            Some(Message::HistoryExport("srt")),
         ),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let mut actions_row2 = row![neu_btn(
+    .spacing(8);
+    let mut more = row![neu_btn(
         "Elimina",
         false,
         true,
         false,
-        sess.map(|s| Message::AskConfirm(
-            "Eliminare questa trascrizione?".to_string(),
-            ConfirmAction::DeleteHistorySession(s.id.clone()),
+        (!editing).then(|| Message::AskConfirm(
+            "Eliminare questa trascrizione e il relativo audio?".to_string(),
+            ConfirmAction::DeleteSession(sess.id.clone()),
         )),
     )]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    if let Some(s) = sess
-        && s.kind == "meeting"
-    {
-        actions_row2 = actions_row2.push(neu_btn(
+    .spacing(8);
+    if sess.kind == "meeting" {
+        more = more.push(neu_btn(
             "Apri revisione",
             false,
             true,
             false,
-            Some(Message::MeetingSelect(s.id.clone())),
+            Some(Message::MeetingSelect(sess.id.clone())),
         ));
-        actions_row1 = actions_row1.spacing(8);
     }
-
-    let name_field: Element<'_, Message> = if has_sess {
-        neu_field(
-            "Nome sessione",
-            &state.history_name_input,
-            Some(Message::HistoryEditName),
-        )
-    } else {
-        neu_field("Nome sessione", "", None::<fn(String) -> Message>)
-    };
 
     let header = row![
         column![
@@ -237,131 +220,132 @@ fn view_history_detail_card(state: &AppState) -> Element<'_, Message> {
                 .size(10)
                 .font(FONT_BOLD)
                 .color(ThemeTokens::ACCENT),
-            text(title_text)
+            text(title)
                 .size(18)
                 .font(FONT_BOLD)
                 .color(ThemeTokens::TEXT),
         ]
         .spacing(4)
         .width(Length::Fixed(140.0)),
-        column![name_field, actions_row1, actions_row2]
-            .spacing(8)
-            .width(Length::Fill),
+        column![
+            neu_field(
+                "Nome sessione",
+                &selected.name_input,
+                Some(Message::HistoryEditName),
+            ),
+            actions,
+            more,
+        ]
+        .spacing(8)
+        .width(Length::Fill),
     ]
     .spacing(15)
-    .align_y(Alignment::Start)
     .width(Length::Fill);
 
-    let mut body = Column::new().spacing(10).width(Length::Fill).push(header);
-
-    if let Some(s) = sess {
-        let metrics_left = column![
-            metric_row("Tipo", &s.kind),
-            metric_row("Modello", model_label(&s.model)),
-            metric_row("Avvio", &s.started_at),
+    let metrics = row![
+        column![
+            metric_row("Tipo", sess.kind.as_str()),
+            metric_row("Modello", model_name(&sess.model)),
+            metric_row("Avvio", sess.started_at.as_str()),
         ]
         .spacing(5)
-        .width(Length::FillPortion(1));
-        let metrics_right = column![
-            metric_row("Stato", status_label(&s.status)),
-            metric_row(
-                "Lingua",
-                if s.language.is_empty() {
-                    "auto"
-                } else {
-                    &s.language
-                }
-            ),
-            metric_row("Sorgente", &s.source),
+        .width(Length::FillPortion(1)),
+        column![
+            metric_row("Stato", status_name(&sess.status)),
+            metric_row("Lingua", language_name(&sess.language)),
+            metric_row("Sorgente", source_name(&sess.source)),
         ]
         .spacing(5)
-        .width(Length::FillPortion(1));
+        .width(Length::FillPortion(1)),
+    ]
+    .spacing(16);
 
-        body = body.push(
-            row![metrics_left, metrics_right]
-                .spacing(16)
-                .width(Length::Fill),
-        );
-
-        let mut profile_opts = vec![ChoiceItem::new("raw", "Originale")];
-        profile_opts.extend(
+    let profiles: Vec<ChoiceItem> = std::iter::once(ChoiceItem::new("raw", "Originale"))
+        .chain(
             PROFILES
                 .iter()
                 .map(|(id, label)| ChoiceItem::new(*id, *label)),
-        );
-        let selected_prof = profile_opts
-            .iter()
-            .find(|c| c.value == state.history_profile)
-            .cloned()
-            .or_else(|| profile_opts.first().cloned());
-
-        let profile_row = row![
-            field_label("Vista testo"),
-            container(neu_combo(
-                profile_opts,
-                selected_prof,
-                Message::HistorySetProfile,
-            ))
-            .width(Length::Fill),
-            neu_btn(
-                "Genera profilo",
-                false,
-                true,
-                false,
-                (state.history_profile != "raw").then_some(Message::HistoryGenerateProfile),
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-        body = body.push(profile_row);
-    }
-
-    let text_el: Element<'_, Message> = if displayed_text.is_empty() {
-        text("Il contenuto della sessione selezionata apparirà qui.")
-            .size(13)
-            .color(COLOR_MUTED_DARK)
-            .into()
-    } else {
-        text(displayed_text)
-            .size(13)
-            .color(ThemeTokens::TEXT)
-            .into()
-    };
-
-    let transcript_box = neu_inset(
-        scrollable(
-            container(text_el)
-                .padding(Padding::from([12, 14]))
-                .width(Length::Fill),
         )
-        .height(Length::Fixed(270.0))
-        .width(Length::Fill),
-    )
-    .radius(ThemeTokens::CONTROL_RADIUS)
-    .width(Length::Fill);
-
-    body = body.push(transcript_box);
-
-    // Quick jump link if meeting is opened from history
-    if let Some(s) = sess
-        && s.kind == "meeting"
-        && state
-            .selected_meeting
-            .as_ref()
-            .map(|m| m.session.id.as_str())
-            == Some(s.id.as_str())
-    {
-        body = body.push(neu_btn(
-            "Vai alla pagina Riunione",
+        .collect();
+    let current = profiles
+        .iter()
+        .find(|c| c.value == selected.profile)
+        .cloned();
+    let profile_row = row![
+        field_label("Vista testo"),
+        container(neu_combo(profiles, current, Message::HistorySetProfile)).width(Length::Fill),
+        neu_btn(
+            "Genera profilo",
             false,
             true,
             false,
-            Some(Message::SelectView(NavView::Meeting)),
+            (selected.profile != "raw").then_some(Message::HistoryGenerate),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut body = column![header, metrics, profile_row]
+        .spacing(10)
+        .width(Length::Fill);
+    if selected.recording.is_some() {
+        body = body
+            .push(player::view(state, PlayerTarget::History))
+            .push(neu_btn(
+                "Elimina audio",
+                false,
+                true,
+                false,
+                Some(Message::AskConfirm(
+                    "Eliminare la registrazione microfono?".to_string(),
+                    ConfirmAction::DeleteRecording(sess.id.clone()),
+                )),
+            ));
+    }
+    if !selected.quality.is_empty() {
+        body = body.push(neu_btn(
+            if selected.quality_expanded {
+                "Nascondi tratti da verificare"
+            } else {
+                "Mostra tratti da verificare"
+            },
+            false,
+            true,
+            false,
+            Some(Message::HistoryToggleQuality),
         ));
+        if selected.quality_expanded {
+            body = body.push(accent_help(selected.quality.clone()));
+        }
     }
 
-    card(body).height(Length::Fixed(640.0)).into()
+    let shown: Element<'_, Message> = if content.is_empty() {
+        text(if selected.profile == "raw" {
+            "Nessun testo."
+        } else {
+            "Profilo non ancora generato."
+        })
+        .size(13)
+        .color(COLOR_MUTED_DARK)
+        .into()
+    } else {
+        text(content).size(13).color(ThemeTokens::TEXT).into()
+    };
+    body = body.push(
+        neu_inset(
+            scrollable(
+                container(shown)
+                    .padding(Padding::from([12, 14]))
+                    .width(Length::Fill),
+            )
+            .style(styles::neu_scrollbar)
+            .height(Length::Fixed(270.0))
+            .width(Length::Fill),
+        )
+        .radius(ThemeTokens::CONTROL_RADIUS)
+        .width(Length::Fill),
+    );
+    card(body).into()
 }
 
 fn view_recovery_card(state: &AppState) -> Element<'_, Message> {
@@ -370,22 +354,22 @@ fn view_recovery_card(state: &AppState) -> Element<'_, Message> {
         "I recovery WAV possono essere ritrascritti con il modello e la lingua correnti. Il file originale resta disponibile finché non lo elimini esplicitamente.",
     );
 
-    let list_body: Element<'_, Message> = if state.recovery_wavs.is_empty() {
+    let can_recover = !state.settings_dirty && !state.controller.is_file_busy();
+    let list_body: Element<'_, Message> = if state.recovery.is_empty() {
         empty_state("Nessun audio da recuperare.", 70.0)
     } else {
         let mut col = Column::new().spacing(8).width(Length::Fill);
-        for rec in &state.recovery_wavs {
-            let label = format!("{} ({:.1} KiB)", rec.name, rec.size_bytes as f64 / 1024.0);
+        for rec in &state.recovery {
             col = col.push(
                 row![
-                    help_text(label),
+                    help_text(rec.display_name.as_str()),
                     container(text("")).width(Length::Fill),
                     neu_btn(
                         "Ritrascrivi",
                         false,
                         true,
                         false,
-                        Some(Message::HistoryRecoverWav(rec.path.clone())),
+                        can_recover.then(|| Message::HistoryRecover(rec.path.clone())),
                     ),
                     neu_btn(
                         "Elimina",
@@ -394,7 +378,7 @@ fn view_recovery_card(state: &AppState) -> Element<'_, Message> {
                         false,
                         Some(Message::AskConfirm(
                             "Eliminare questo audio da recuperare?".to_string(),
-                            ConfirmAction::DeleteRecoveryWav(rec.path.clone()),
+                            ConfirmAction::DeleteRecovery(rec.path.clone()),
                         )),
                     ),
                 ]
@@ -412,26 +396,4 @@ fn view_recovery_card(state: &AppState) -> Element<'_, Message> {
             .width(Length::Fill),
     )
     .into()
-}
-
-fn status_label(status: &str) -> &str {
-    match status {
-        "completed" => "Completata",
-        "running" => "In corso",
-        "recording" => "Registrazione",
-        "transcribing" => "Trascrizione",
-        "diarizing" => "Diarizzazione",
-        "cancelled" => "Annullata",
-        "error" => "Errore",
-        "interrupted" => "Interrotta",
-        other => other,
-    }
-}
-
-fn model_label(model: &str) -> &str {
-    match model {
-        "large-v3" => "Whisper Large v3",
-        "Qwen3-ASR-1.7B" => "Qwen3-ASR 1.7B",
-        other => other,
-    }
 }

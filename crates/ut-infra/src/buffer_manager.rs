@@ -158,7 +158,6 @@ impl BufferManager {
             guard.spool_read_pos = 0;
             guard.spooled_count = 0;
             guard.spool_active = false;
-            guard.input_closed = false;
             count
         } else {
             0

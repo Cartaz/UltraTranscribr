@@ -1,14 +1,16 @@
-//! All 6 views + dark neumorphism application shell (`Main.qml` 1:1 port).
+//! Application shell and pages.
 
 pub mod file;
 pub mod history;
 pub mod live;
 pub mod logs;
 pub mod meeting;
+pub mod player;
+pub mod review;
 pub mod settings;
 
-use iced::widget::{Column, Stack, column, container, row, svg, text};
-use iced::{Alignment, Background, Color, Element, Length, Padding};
+use iced::widget::{Column, Stack, column, container, opaque, row, svg, text};
+use iced::{Alignment, Background, Color, Element, Length, Padding, Shadow};
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
 use ut_core::constants::AppMeta;
 
@@ -55,7 +57,6 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
 
     let mut layers = Stack::new().push(main_layout);
 
-    // Floating toast notification (top-right, orange selected RaisedSurface)
     if let Some(ref msg) = state.toast {
         let toast_box = neu_raised_strong(
             row![
@@ -87,17 +88,20 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
         layers = layers.push(positioned);
     }
 
-    // Modal confirmation popup (`Main.qml` lines 300-353)
-    if let Some((ref prompt, _)) = state.confirm_modal {
-        let dialog = container(
+    if let Some((ref prompt, _)) = state.confirm {
+        layers = layers.push(modal(
             column![
                 text("Conferma")
                     .size(18)
                     .font(FONT_BOLD)
-                    .color(ThemeTokens::TEXT),
-                text(prompt.as_str()).size(14).color(ThemeTokens::TEXT),
+                    .color(ThemeTokens::TEXT)
+                    .width(Length::Fill),
+                text(prompt.as_str())
+                    .size(14)
+                    .color(ThemeTokens::TEXT)
+                    .width(Length::Fill),
                 row![
-                    neu_btn("Annulla", false, false, false, Some(Message::ConfirmCancel)),
+                    neu_btn("Annulla", false, false, false, Some(Message::Escape)),
                     neu_btn("Conferma", true, false, false, Some(Message::ConfirmAccept)),
                 ]
                 .spacing(10)
@@ -105,13 +109,41 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
             ]
             .spacing(16)
             .align_x(Alignment::End)
-            .width(Length::Fill),
-        )
+            .width(Length::Fill)
+            .into(),
+        ));
+    }
+
+    if state.closing {
+        layers = layers.push(modal(
+            column![
+                text("Chiusura in corso…")
+                    .size(18)
+                    .font(FONT_BOLD)
+                    .color(ThemeTokens::TEXT),
+                help_text("Salvo le registrazioni e fermo i motori."),
+            ]
+            .spacing(8)
+            .into(),
+        ));
+    }
+
+    layers.width(Length::Fill).height(Length::Fill).into()
+}
+
+/// Content above everything else; the page behind it cannot be used.
+fn modal(content: Element<'_, Message>) -> Element<'_, Message> {
+    let dialog = container(content)
         .padding(20)
         .width(Length::Fixed(460.0))
-        .style(styles::modal_box);
-
-        let backdrop = container(dialog)
+        // tiny-skia paints shadows outside the damaged area, so a partial redraw behind the
+        // dialog would darken it a little more every time.
+        .style(|theme| container::Style {
+            shadow: Shadow::default(),
+            ..styles::modal_box(theme)
+        });
+    opaque(
+        container(dialog)
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
@@ -119,11 +151,8 @@ pub fn view_shell(state: &AppState) -> Element<'_, Message> {
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
                 ..container::Style::default()
-            });
-        layers = layers.push(backdrop);
-    }
-
-    layers.width(Length::Fill).height(Length::Fill).into()
+            }),
+    )
 }
 
 fn view_sidebar(state: &AppState) -> Element<'_, Message> {

@@ -1,4 +1,4 @@
-//! Global domain constants matching `config/constants.py`.
+//! Global domain constants.
 
 pub struct AppMeta;
 
@@ -35,7 +35,6 @@ impl ProcessDefaults {
     pub const MAX_RECONNECT_ATTEMPTS: usize = 5;
     pub const OVERLAP_DURATION_S: f64 = 2.0;
     pub const SEGMENT_LENGTH_S: f64 = 10.0;
-    pub const MIN_SEGMENT_S: f64 = 2.0;
     pub const FILE_SEGMENT_LENGTH_S: f64 = 30.0;
     pub const FILE_OVERLAP_DURATION_S: f64 = 2.0;
     pub const SILENCE_RMS_THRESHOLD: f32 = 0.005;
@@ -68,7 +67,6 @@ impl SyclDefaults {
     pub const PORT: u16 = 8082;
     pub const HOST: &'static str = "127.0.0.1";
     pub const HEALTH_TIMEOUT_S: f64 = 90.0;
-    pub const HEALTH_POLL_INTERVAL_S: f64 = 0.5;
     pub const LIVE_REQUEST_TIMEOUT_S: f64 = 180.0;
     pub const FILE_CHUNK_REQUEST_TIMEOUT_S: f64 = 600.0;
     pub const VAD_THRESHOLD: f32 = 0.5;
@@ -77,12 +75,7 @@ impl SyclDefaults {
 pub struct WhisperServerDefaults;
 
 impl WhisperServerDefaults {
-    pub const MODEL_REPO_ID: &'static str = "ggerganov/whisper.cpp";
-    pub const MODEL_REPO_FALLBACK: &'static str = "ggml-org/whisper-large-v3-turbo";
-    pub const VAD_REPO_ID: &'static str = "ggml-org/whisper-vad";
-    pub const VAD_MODEL_FILENAME: &'static str = "ggml-silero-v6.2.0.bin";
     pub const SERVER_BINARY_NAME: &'static str = "whisper-server";
-    pub const WHISPER_PINNED_REV: &'static str = "284029c07012d2000941a08d38a31ffb71f4734e";
 }
 
 pub struct UiConstraints;

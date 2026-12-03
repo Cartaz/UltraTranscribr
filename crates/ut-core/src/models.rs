@@ -157,27 +157,6 @@ impl TranscriptSession {
             derived_profiles: self.derived_outputs.keys().cloned().collect(),
         }
     }
-
-    pub fn matches_terms(&self, terms: &[String]) -> bool {
-        if terms.is_empty() {
-            return true;
-        }
-        let title = session_title(self);
-        let haystack = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            self.text,
-            self.name,
-            title,
-            self.source_path,
-            self.source,
-            self.model,
-            self.language,
-            self.kind,
-            self.status
-        )
-        .to_lowercase();
-        terms.iter().all(|term| haystack.contains(term.as_str()))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

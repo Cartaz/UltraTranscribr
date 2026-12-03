@@ -6,15 +6,6 @@ use serde_json::Value;
 
 use crate::constants::{ProcessDefaults, SyclDefaults, UiConstraints};
 
-pub const BACKEND_SETTING_KEYS: &[&str] = &[
-    "model_size",
-    "beam_size",
-    "vad_filter",
-    "vad_min_silence_ms",
-    "server_port",
-    "backend_instances",
-];
-
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
     "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
@@ -143,10 +134,6 @@ impl Default for Settings {
 impl Settings {
     pub fn chunk_samples(&self) -> usize {
         ((self.sample_rate as u64) * (self.chunk_ms as u64) / 1000) as usize
-    }
-
-    pub fn server_url(&self) -> String {
-        format!("http://{}:{}", SyclDefaults::HOST, self.server_port)
     }
 
     pub fn backend_restart_required(&self, other: &Self) -> bool {

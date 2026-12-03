@@ -17,11 +17,12 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use suite_platform::atomic_write_bytes;
+use tokio_util::sync::CancellationToken;
 use ut_core::meeting_alignment::{DiarizationTurn, ReviewSegment};
 use ut_core::models::{
     MeetingMetadata, ReviewChange, ReviewDraftCheckpoint, ReviewDraftEdit, TranscriptSession,
     TranscriptSessionSummary, UNDO_MERGE_WINDOW_S, UNDO_STACK_LIMIT, hex_lower,
-    render_meeting_export, render_meeting_text, review_key, validate_session_id,
+    render_meeting_export, review_key, validate_session_id,
 };
 
 use crate::history_store::TranscriptHistoryStore;
@@ -59,10 +60,6 @@ impl MeetingStore {
             lock: Mutex::new(()),
             verified_originals: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     pub fn create(
@@ -261,7 +258,12 @@ impl MeetingStore {
         self.write_meta(session_id, &data)
     }
 
-    pub fn retain_original(&self, session_id: &str, source: &Path) -> Result<PathBuf, String> {
+    pub fn retain_original(
+        &self,
+        session_id: &str,
+        source: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, String> {
         {
             let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_string())?;
             let _ = self.require_meta(session_id)?;
@@ -301,6 +303,9 @@ impl MeetingStore {
             let res = (|| -> Result<(), String> {
                 let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
                 loop {
+                    if cancel.is_cancelled() {
+                        return Err("import riunione interrotto".to_string());
+                    }
                     let n = incoming.read(&mut buf).map_err(|e| e.to_string())?;
                     if n == 0 {
                         break;
@@ -692,16 +697,6 @@ impl MeetingStore {
         atomic_write_bytes(&path, &bytes, 0o600).map_err(|e| e.to_string())
     }
 
-    pub fn rendered_text(&self, session_id: &str) -> Result<String, String> {
-        let loaded = self
-            .get(session_id)
-            .ok_or_else(|| "riunione non trovata".to_string())?;
-        Ok(render_meeting_text(
-            &loaded.metadata.review_segments,
-            &loaded.metadata.speaker_names,
-        ))
-    }
-
     pub fn export(&self, session_id: &str, target: &Path, fmt: &str) -> Result<PathBuf, String> {
         let loaded = self
             .get(session_id)
@@ -739,8 +734,10 @@ impl MeetingStore {
         let mut data = self.require_meta(session_id)?;
         let mut deleted = false;
         for path in self.audio_paths(&data) {
-            if fs::remove_file(&path).is_ok() {
-                deleted = true;
+            match fs::remove_file(&path) {
+                Ok(()) => deleted = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Impossibile eliminare {}: {e}", path.display())),
             }
         }
         data.recording = json!({});
@@ -759,7 +756,9 @@ impl MeetingStore {
     }
 
     pub fn delete_meeting(&self, session_id: &str) -> Result<bool, String> {
-        let _ = self.delete_audio(session_id);
+        if self.meta_path(session_id)?.is_file() {
+            self.delete_audio(session_id)?;
+        }
         let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_string())?;
         if let Ok(path) = self.meta_path(session_id) {
             let _ = fs::remove_file(path);
@@ -893,6 +892,23 @@ impl MeetingStore {
                 && !result.contains(&p)
             {
                 result.push(p);
+            }
+        }
+        // Tracks and mixes left by an interrupted meeting are not in the metadata yet.
+        let prefixes = [".", "-original.", "-source-"].map(|s| format!("{}{s}", data.id));
+        for entry in fs::read_dir(&self.recordings_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            if prefixes
+                .iter()
+                .any(|p| name.to_string_lossy().starts_with(p))
+                && let Ok(path) = fs::canonicalize(entry.path())
+                && !result.contains(&path)
+            {
+                result.push(path);
             }
         }
         result

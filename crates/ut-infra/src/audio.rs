@@ -1,30 +1,22 @@
-//! Native Linux PulseAudio/PipeWire enumeration, isolated stream routing,
-//! direct PCM capture (zero PortAudio, zero PULSE_SOURCE env races, zero pactl forks!),
-//! FFmpeg media normalization, and Symphonia + PulseAudio audio playback for ReviewEditor.
+//! Native Linux PulseAudio/PipeWire enumeration, isolated stream routing and direct PCM capture.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
+use libpulse_binding::def::BufferAttr;
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::sample::{Format, Spec};
 use libpulse_binding::stream::Direction;
 use libpulse_simple_binding::Simple;
 use serde_json::{Value, json};
 use suite_platform::atomic_write_bytes;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use ut_core::audio_math::StreamingLinearResampler;
 use ut_core::audio_routing::{
     PlaybackStream, ROUTE_PREFIX, ReplacementOutcome, find_replacement_stream,
@@ -374,8 +366,25 @@ impl StreamRouteLease {
                 .lock()
                 .unwrap()
                 .ok_or_else(|| "load-module module-null-sink fallito".to_string())?;
-            let op_move = intro.move_sink_input_by_name(selected.id, &sink_name, None);
-            drive_op(ml, op_move);
+            if mid == u32::MAX {
+                return Err("load-module module-null-sink fallito".to_string());
+            }
+            let moved = Arc::new(AtomicBool::new(false));
+            let m = Arc::clone(&moved);
+            let op = intro.move_sink_input_by_name(
+                selected.id,
+                &sink_name,
+                Some(Box::new(move |ok| m.store(ok, Ordering::SeqCst))),
+            );
+            drive_op(ml, op);
+            if !moved.load(Ordering::SeqCst) {
+                let op = intro.unload_module(mid, |_| {});
+                drive_op(ml, op);
+                return Err(format!(
+                    "Impossibile isolare lo stream audio #{}. Aggiorna l'elenco e riprova.",
+                    selected.id
+                ));
+            }
             Ok(mid)
         })?;
 
@@ -389,6 +398,7 @@ impl StreamRouteLease {
             selected.id,
             &original_sinks,
         );
+        let (state_w, monitor_w) = (state_path.clone(), monitor_name.clone());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_w = Arc::clone(&stop_flag);
@@ -421,6 +431,9 @@ impl StreamRouteLease {
                             map.insert(rep.id, rep.sink_name.clone());
                         }
                         active_id = rep.id;
+                        persist_route_state(
+                            &state_w, module_id, &sink_w, &monitor_w, active_id, &orig_w,
+                        );
                     }
                 }
             })
@@ -443,7 +456,9 @@ impl StreamRouteLease {
     }
 
     fn cleanup(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        if self.stop_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if let Some(h) = self.watcher.take() {
             let _ = h.join();
         }
@@ -464,7 +479,7 @@ impl StreamRouteLease {
             drive_op(ml, op);
             Ok(())
         });
-        let _ = fs::remove_file(&self.state_path);
+        update_route_state(&self.state_path, &self.sink_name, None);
     }
 }
 
@@ -499,23 +514,79 @@ fn persist_route_state(
                 .collect()
         })
         .unwrap_or_default();
-    let payload = json!({
-        "routes": [{
-            "module_id": module_id,
-            "sink_name": sink_name,
-            "monitor_name": monitor_name,
-            "selected_stream_id": selected_id,
-            "active_stream_id": selected_id,
-            "original_sinks": orig_map,
-        }]
+    let route = json!({
+        "module_id": module_id,
+        "sink_name": sink_name,
+        "monitor_name": monitor_name,
+        "selected_stream_id": selected_id,
+        "active_stream_id": selected_id,
+        "original_sinks": orig_map,
     });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+    update_route_state(state_path, sink_name, Some(route));
+}
+
+static ROUTE_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Replaces (or removes) only the route owned by `sink_name`, keeping the other active leases.
+fn update_route_state(state_path: &Path, sink_name: &str, route: Option<Value>) {
+    let _guard = ROUTE_STATE_LOCK.lock();
+    let mut routes: Vec<Value> = fs::read_to_string(state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("routes").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    routes.retain(|r| r.get("sink_name").and_then(Value::as_str) != Some(sink_name));
+    routes.extend(route);
+    if routes.is_empty() {
+        let _ = fs::remove_file(state_path);
+    } else if let Ok(bytes) = serde_json::to_vec_pretty(&json!({ "routes": routes })) {
         let _ = atomic_write_bytes(state_path, &bytes, 0o600);
     }
 }
 
-/// Captures mono `f32` PCM directly from a named PulseAudio/PipeWire source
-/// (or default source when `source_name` is `None`), resampling to `target_sr`.
+/// Resolves a capture selection to a PulseAudio source name, honouring the advanced settings:
+/// `forced` (`sink_name`) wins over discovery, `keyword` filters automatic microphone choice.
+pub fn resolve_source(
+    inventory: &AudioInventory,
+    source: &str,
+    selected: &str,
+    forced: Option<&str>,
+    keyword: &str,
+) -> Result<Option<String>, String> {
+    if !selected.trim().is_empty() {
+        return Ok(Some(selected.trim().to_string()));
+    }
+    let forced = forced.map(str::trim).filter(|s| !s.is_empty());
+    if source == "system" {
+        if let Some(name) = forced.filter(|n| n.ends_with(".monitor")) {
+            return Ok(Some(name.to_string()));
+        }
+        if inventory.default_sink.is_empty() {
+            return Err(
+                "Impossibile trovare l'audio di sistema: verifica che PipeWire abbia un'uscita predefinita o scegli un monitor."
+                    .to_string(),
+            );
+        }
+        return Ok(Some(format!("{}.monitor", inventory.default_sink)));
+    }
+    if let Some(name) = forced.filter(|n| !n.ends_with(".monitor")) {
+        return Ok(Some(name.to_string()));
+    }
+    let needle = keyword.trim().to_lowercase();
+    if !needle.is_empty()
+        && let Some(mic) = inventory.microphones.iter().find(|m| {
+            m.name.to_lowercase().contains(&needle)
+                || m.description.to_lowercase().contains(&needle)
+        })
+    {
+        return Ok(Some(mic.name.clone()));
+    }
+    Ok(None)
+}
+
+/// Captures mono `f32` PCM directly from a named PulseAudio/PipeWire source (default source when
+/// `None`), resampling to `target_sr`. A dropped stream is reopened a bounded number of times;
+/// `on_fatal` fires only when every attempt failed.
 pub struct PulseCaptureHandle {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -526,7 +597,8 @@ impl PulseCaptureHandle {
         source_name: Option<String>,
         capture_sr: u32,
         target_sr: u32,
-        mut on_samples: impl FnMut(Vec<f32>) + Send + 'static,
+        mut on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_fatal: impl FnOnce(String) + Send + 'static,
     ) -> Result<Self, String> {
         let spec = Spec {
             format: Format::F32le,
@@ -542,45 +614,81 @@ impl PulseCaptureHandle {
         let handle = thread::Builder::new()
             .name("ut-pulse-capture".to_string())
             .spawn(move || {
-                let simple = match Simple::new(
-                    None,
-                    "UltraTranscribr",
-                    Direction::Record,
-                    source_name.as_deref(),
-                    "AudioCapture",
-                    &spec,
-                    None,
-                    None,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::error!("Apertura cattura PulseAudio fallita: {e:?}");
-                        return;
-                    }
-                };
-                let mut resampler = StreamingLinearResampler::new(capture_sr, target_sr).ok();
-                // ~64 ms blocks
+                // ~64 ms blocks; an explicit fragment keeps the server from delivering 2 s bursts.
                 let block_samples = ((capture_sr as usize) / 16).max(256);
                 let mut byte_buf = vec![0u8; block_samples * 4];
+                let attr = BufferAttr {
+                    maxlength: u32::MAX,
+                    tlength: u32::MAX,
+                    prebuf: u32::MAX,
+                    minreq: u32::MAX,
+                    fragsize: byte_buf.len() as u32,
+                };
+                let mut attempt = 0usize;
                 while !stop_t.load(Ordering::Relaxed) {
-                    if simple.read(&mut byte_buf).is_err() {
-                        break;
-                    }
-                    let (chunks, _) = byte_buf.as_chunks::<4>();
-                    let raw: Vec<f32> = chunks.iter().map(|&b| f32::from_le_bytes(b)).collect();
-                    let samples = if let Some(ref mut r) = resampler {
-                        r.process(&raw, false)
-                    } else {
-                        raw
+                    let opened = Instant::now();
+                    let mut live = false;
+                    let error = match Simple::new(
+                        None,
+                        "UltraTranscribr",
+                        Direction::Record,
+                        source_name.as_deref(),
+                        "AudioCapture",
+                        &spec,
+                        None,
+                        Some(&attr),
+                    ) {
+                        Err(e) => format!("apertura cattura fallita: {e}"),
+                        Ok(simple) => {
+                            live = true;
+                            let Ok(mut resampler) =
+                                StreamingLinearResampler::new(capture_sr, target_sr)
+                            else {
+                                on_fatal("Frequenza di cattura non valida".to_string());
+                                return;
+                            };
+                            let mut failure = None;
+                            while !stop_t.load(Ordering::Relaxed) {
+                                if let Err(e) = simple.read(&mut byte_buf) {
+                                    failure = Some(format!("lettura audio interrotta: {e}"));
+                                    break;
+                                }
+                                let (chunks, _) = byte_buf.as_chunks::<4>();
+                                let raw: Vec<f32> =
+                                    chunks.iter().map(|&b| f32::from_le_bytes(b)).collect();
+                                let samples = resampler.process(&raw, false);
+                                if !samples.is_empty() {
+                                    on_samples(&samples);
+                                }
+                            }
+                            let tail = resampler.flush();
+                            if !tail.is_empty() {
+                                on_samples(&tail);
+                            }
+                            match failure {
+                                Some(e) => e,
+                                None => return,
+                            }
+                        }
                     };
-                    if !samples.is_empty() {
-                        on_samples(samples);
+                    if live && opened.elapsed() >= Duration::from_secs(10) {
+                        attempt = 0;
                     }
-                }
-                if let Some(ref mut r) = resampler {
-                    let tail = r.flush();
-                    if !tail.is_empty() {
-                        on_samples(tail);
+                    attempt += 1;
+                    tracing::warn!(
+                        "Errore stream audio ({attempt}/{}): {error}",
+                        ProcessDefaults::MAX_RECONNECT_ATTEMPTS
+                    );
+                    if attempt >= ProcessDefaults::MAX_RECONNECT_ATTEMPTS {
+                        on_fatal(format!(
+                            "Cattura audio terminata dopo {attempt} tentativi: {error}"
+                        ));
+                        return;
+                    }
+                    let resume = Instant::now()
+                        + Duration::from_secs_f64(ProcessDefaults::RECONNECT_DELAY_S);
+                    while Instant::now() < resume && !stop_t.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(50));
                     }
                 }
             })
@@ -592,10 +700,19 @@ impl PulseCaptureHandle {
         })
     }
 
+    /// Stops and joins the capture thread; a read stuck on a vanished source is detached.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                tracing::warn!("Thread di cattura audio ancora bloccato dopo l'arresto");
+            }
         }
     }
 }
@@ -606,355 +723,52 @@ impl Drop for PulseCaptureHandle {
     }
 }
 
-/// Normalizes any audio/video media file to canonical 16 kHz mono FLAC via `ffmpeg` (§5.7 #4).
-pub fn normalize_media_to_flac(input: &Path, output: &Path) -> Result<PathBuf, String> {
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = output.with_extension("flac.tmp");
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            &input.to_string_lossy(),
-            "-vn",
-            "-af",
-            "aresample=async=1:first_pts=0",
-            "-ar",
-            &ProcessDefaults::SAMPLE_RATE.to_string(),
-            "-ac",
-            "1",
-            "-c:a",
-            "flac",
-            &tmp.to_string_lossy(),
-        ])
-        .status()
-        .map_err(|e| format!("ffmpeg non disponibile: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("ffmpeg normalizzazione FLAC fallita ({status})"));
-    }
-    fs::rename(&tmp, output).map_err(|e| e.to_string())?;
-    Ok(output.to_path_buf())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Decodes any audio/video file to 16 kHz mono PCM16 LE bytes via `ffmpeg` for chunked Whisper.
-pub fn decode_media_to_pcm16_16k(input: &Path) -> Result<Vec<u8>, String> {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-            &input.to_string_lossy(),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "s16le",
-            "-acodec",
-            "pcm_s16le",
-            "pipe:1",
-        ])
-        .output()
-        .map_err(|e| format!("ffmpeg non disponibile: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Decodifica audio fallita: {stderr}"));
-    }
-    Ok(out.stdout)
-}
-
-/// Lightweight native audio player for ReviewEditor (Symphonia + libpulse-simple, zero QtMultimedia!).
-pub struct NativeAudioPlayer {
-    playing: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    position_ms: Arc<AtomicU64>,
-    duration_ms: Arc<AtomicU64>,
-    seek_target_ms: Arc<Mutex<Option<u64>>>,
-    source_path: Mutex<Option<PathBuf>>,
-    worker: Mutex<Option<thread::JoinHandle<()>>>,
-}
-
-impl Default for NativeAudioPlayer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl NativeAudioPlayer {
-    pub fn new() -> Self {
-        Self {
-            playing: Arc::new(AtomicBool::new(false)),
-            stop: Arc::new(AtomicBool::new(false)),
-            position_ms: Arc::new(AtomicU64::new(0)),
-            duration_ms: Arc::new(AtomicU64::new(0)),
-            seek_target_ms: Arc::new(Mutex::new(None)),
-            source_path: Mutex::new(None),
-            worker: Mutex::new(None),
-        }
+    #[test]
+    fn route_state_keeps_other_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.json");
+        let origs = Arc::new(Mutex::new(HashMap::from([(1u32, "sink".to_string())])));
+        persist_route_state(&path, 1, "a", "a.monitor", 1, &origs);
+        persist_route_state(&path, 2, "b", "b.monitor", 2, &origs);
+        update_route_state(&path, "a", None);
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let routes = raw["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["sink_name"], "b");
+        update_route_state(&path, "b", None);
+        assert!(!path.exists());
     }
 
-    pub fn load(&self, path: Option<PathBuf>) {
-        self.stop_worker();
-        self.position_ms.store(0, Ordering::Relaxed);
-        self.duration_ms.store(0, Ordering::Relaxed);
-        self.playing.store(false, Ordering::Relaxed);
-        if let Some(ref p) = path
-            && let Ok(dur) = probe_duration_ms(p)
-        {
-            self.duration_ms.store(dur, Ordering::Relaxed);
-        }
-        if let Ok(mut sp) = self.source_path.lock() {
-            *sp = path;
-        }
-    }
-
-    pub fn play(&self) {
-        if self.playing.load(Ordering::Relaxed) {
-            return;
-        }
-        let path = match self.source_path.lock().ok().and_then(|g| g.clone()) {
-            Some(p) if p.is_file() => p,
-            _ => return,
+    #[test]
+    fn source_resolution_honours_selection_forced_device_and_keyword() {
+        let inv = AudioInventory {
+            default_sink: "out".into(),
+            microphones: vec![AudioDeviceInfo {
+                name: "mic.usb".into(),
+                description: "Yeti".into(),
+                is_monitor: false,
+                sample_rate: 48_000,
+            }],
+            ..Default::default()
         };
-        let has_worker = self
-            .worker
-            .lock()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|h| !h.is_finished()));
-        self.playing.store(true, Ordering::SeqCst);
-        if has_worker {
-            return;
-        }
-
-        self.stop.store(false, Ordering::SeqCst);
-        let playing = Arc::clone(&self.playing);
-        let stop = Arc::clone(&self.stop);
-        let pos_ms = Arc::clone(&self.position_ms);
-        let dur_ms = Arc::clone(&self.duration_ms);
-        let seek_req = Arc::clone(&self.seek_target_ms);
-
-        let handle = thread::Builder::new()
-            .name("ut-audio-player".to_string())
-            .spawn(move || {
-                let Ok((samples, sr)) = decode_file_to_f32_mono(&path) else {
-                    playing.store(false, Ordering::SeqCst);
-                    return;
-                };
-                if samples.is_empty() || sr == 0 {
-                    playing.store(false, Ordering::SeqCst);
-                    return;
-                }
-                let total_ms = (samples.len() as u64 * 1000) / sr as u64;
-                dur_ms.store(total_ms, Ordering::Relaxed);
-
-                let spec = Spec {
-                    format: Format::F32le,
-                    channels: 1,
-                    rate: sr,
-                };
-                let Ok(simple) = Simple::new(
-                    None,
-                    "UltraTranscribr",
-                    Direction::Playback,
-                    None,
-                    "ReviewPlayback",
-                    &spec,
-                    None,
-                    None,
-                ) else {
-                    playing.store(false, Ordering::SeqCst);
-                    return;
-                };
-
-                let mut cursor = ((pos_ms.load(Ordering::Relaxed) as usize * sr as usize) / 1000)
-                    .min(samples.len());
-                let chunk_len = ((sr as usize) / 20).max(256); // 50 ms
-                let mut out_bytes = Vec::with_capacity(chunk_len * 4);
-
-                while !stop.load(Ordering::Relaxed) {
-                    if let Ok(mut s) = seek_req.lock()
-                        && let Some(target_ms) = s.take()
-                    {
-                        cursor = ((target_ms as usize * sr as usize) / 1000).min(samples.len());
-                        pos_ms.store(target_ms.min(total_ms), Ordering::Relaxed);
-                    }
-                    if !playing.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(25));
-                        continue;
-                    }
-                    if cursor >= samples.len() {
-                        playing.store(false, Ordering::SeqCst);
-                        pos_ms.store(total_ms, Ordering::Relaxed);
-                        continue;
-                    }
-                    let end = (cursor + chunk_len).min(samples.len());
-                    out_bytes.clear();
-                    for &s in &samples[cursor..end] {
-                        out_bytes.extend_from_slice(&s.to_le_bytes());
-                    }
-                    if simple.write(&out_bytes).is_err() {
-                        break;
-                    }
-                    cursor = end;
-                    pos_ms.store((cursor as u64 * 1000) / sr as u64, Ordering::Relaxed);
-                }
-            })
-            .ok();
-
-        if let Ok(mut w) = self.worker.lock() {
-            *w = handle;
-        }
-    }
-
-    pub fn pause(&self) {
-        self.playing.store(false, Ordering::SeqCst);
-    }
-
-    pub fn toggle(&self) {
-        if self.is_playing() {
-            self.pause();
-        } else {
-            self.play();
-        }
-    }
-
-    pub fn seek_seconds(&self, seconds: f64) {
-        let ms = (seconds.max(0.0) * 1000.0).round() as u64;
-        self.position_ms.store(ms, Ordering::Relaxed);
-        if let Ok(mut s) = self.seek_target_ms.lock() {
-            *s = Some(ms);
-        }
-    }
-
-    pub fn is_playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed)
-    }
-
-    pub fn position_seconds(&self) -> f64 {
-        self.position_ms.load(Ordering::Relaxed) as f64 / 1000.0
-    }
-
-    pub fn duration_seconds(&self) -> f64 {
-        self.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0
-    }
-
-    pub fn stop_worker(&self) {
-        self.playing.store(false, Ordering::SeqCst);
-        self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut w) = self.worker.lock()
-            && let Some(h) = w.take()
-        {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for NativeAudioPlayer {
-    fn drop(&mut self) {
-        self.stop_worker();
-    }
-}
-
-fn probe_duration_ms(path: &Path) -> Result<u64, String> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
-        && let Ok(r) = claxon::FlacReader::open(path)
-    {
-        let info = r.streaminfo();
-        if let Some(samples) = info.samples
-            && info.sample_rate > 0
-        {
-            return Ok(samples * 1000 / info.sample_rate as u64);
-        }
-    }
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| e.to_string())?;
-    let track = probed
-        .format
-        .default_track()
-        .ok_or_else(|| "nessuna traccia audio".to_string())?;
-    let sr = track.codec_params.sample_rate.unwrap_or(16_000) as u64;
-    let frames = track.codec_params.n_frames.unwrap_or(0);
-    Ok(frames * 1000 / sr.max(1))
-}
-
-fn decode_file_to_f32_mono(path: &Path) -> Result<(Vec<f32>, u32), String> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
-        && let Ok(res) = crate::recorder::decode_flac_f32(path)
-    {
-        return Ok(res);
-    }
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| e.to_string())?;
-    let track = probed
-        .format
-        .default_track()
-        .ok_or_else(|| "nessuna traccia audio".to_string())?;
-    let track_id = track.id;
-    let sr = track.codec_params.sample_rate.unwrap_or(48_000);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| e.to_string())?;
-
-    let mut out = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    while let Ok(packet) = probed.format.next_packet() {
-        if packet.track_id() != track_id {
-            continue;
-        }
-        let Ok(decoded) = decoder.decode(&packet) else {
-            continue;
+        let ok = |s: &str, sel: &str, f: Option<&str>, k: &str| {
+            resolve_source(&inv, s, sel, f, k).unwrap()
         };
-        let spec = *decoded.spec();
-        let channels = spec.channels.count().max(1);
-        let buf = sample_buf
-            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-        buf.copy_interleaved_ref(decoded);
-        let samples = buf.samples();
-        if channels == 1 {
-            out.extend_from_slice(samples);
-        } else {
-            for frame in samples.chunks_exact(channels) {
-                let sum: f32 = frame.iter().sum();
-                out.push(sum / channels as f32);
-            }
-        }
+        assert_eq!(ok("system", "", None, ""), Some("out.monitor".into()));
+        assert_eq!(
+            ok("system", "x.monitor", None, ""),
+            Some("x.monitor".into())
+        );
+        assert_eq!(ok("microphone", "", None, "yeti"), Some("mic.usb".into()));
+        assert_eq!(
+            ok("microphone", "", Some("forced"), "yeti"),
+            Some("forced".into())
+        );
+        assert_eq!(ok("microphone", "", None, ""), None);
+        assert!(resolve_source(&AudioInventory::default(), "system", "", None, "").is_err());
     }
-    Ok((out, sr))
 }

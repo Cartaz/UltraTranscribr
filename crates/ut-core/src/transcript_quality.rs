@@ -221,25 +221,25 @@ pub fn quality_issues(text: &str, raw_segments: &[Value], pcm16: &[u8]) -> Vec<Q
     issues
 }
 
-/// Decides whether a 12 s quality recovery pass should replace the original 30 s chunk:
-/// accepted strictly if it reduces total quality issues without introducing uncovered audio loss.
+/// Decides whether the short-window recovery pass replaces the original chunk: it must be complete,
+/// have strictly fewer issues and not lose more than half a second of covered speech.
 pub fn should_accept_recovery(
-    original_issues: &[QualityIssue],
-    recovered_issues: &[QualityIssue],
+    original: &[QualityIssue],
+    recovered: &[QualityIssue],
     recovered_text: &str,
+    recovery_complete: bool,
 ) -> bool {
-    if recovered_text.trim().is_empty() {
-        return false;
-    }
-    let orig_uncovered = original_issues
-        .iter()
-        .filter(|i| i.reason == "uncovered_audio")
-        .count();
-    let rec_uncovered = recovered_issues
-        .iter()
-        .filter(|i| i.reason == "uncovered_audio")
-        .count();
-    recovered_issues.len() < original_issues.len() && rec_uncovered <= orig_uncovered
+    let uncovered = |issues: &[QualityIssue]| -> f64 {
+        issues
+            .iter()
+            .filter(|i| i.reason == "uncovered_audio")
+            .map(|i| i.end.unwrap_or(0.0) - i.start.unwrap_or(0.0))
+            .sum()
+    };
+    recovery_complete
+        && !recovered_text.trim().is_empty()
+        && recovered.len() < original.len()
+        && uncovered(recovered) <= uncovered(original) + 0.5
 }
 
 #[cfg(test)]

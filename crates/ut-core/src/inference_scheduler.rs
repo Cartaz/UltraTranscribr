@@ -79,11 +79,12 @@ impl<T> InferenceScheduler<T> {
         })
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.inner.lock().map(|g| g.closed).unwrap_or(true)
-    }
-
-    pub fn acquire(&self, priority: InferencePriority) -> Result<(T, f64), String> {
+    /// Blocks until a resource is granted; `cancelled` is polled while queued.
+    pub fn acquire(
+        &self,
+        priority: InferencePriority,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(T, f64), String> {
         let mut guard = self
             .inner
             .lock()
@@ -100,11 +101,16 @@ impl<T> InferenceScheduler<T> {
             queued_at_s,
         });
 
-        let poll_wait = Duration::from_secs_f64(0.5f64.min(self.aging_seconds));
+        let poll_wait = Duration::from_secs_f64(0.1f64.min(self.aging_seconds));
         loop {
             if guard.closed {
                 guard.waiters.retain(|w| w.sequence != seq);
                 return Err("scheduler inferenza chiuso".to_string());
+            }
+            if cancelled() {
+                guard.waiters.retain(|w| w.sequence != seq);
+                self.cvar.notify_all();
+                return Err("richiesta annullata".to_string());
             }
             let now = (self.clock)();
             if !guard.available.is_empty() && self.is_next_waiter(&guard.waiters, seq, now) {
@@ -173,20 +179,28 @@ mod tests {
             .unwrap(),
         );
 
-        let (r, _) = sched.acquire(InferencePriority::Live).unwrap();
+        let (r, _) = sched.acquire(InferencePriority::Live, || false).unwrap();
         assert_eq!(r, 1);
 
         let s_batch = Arc::clone(&sched);
-        let h_batch =
-            std::thread::spawn(move || s_batch.acquire(InferencePriority::Batch).unwrap().0);
+        let h_batch = std::thread::spawn(move || {
+            s_batch
+                .acquire(InferencePriority::Batch, || false)
+                .unwrap()
+                .0
+        });
         std::thread::sleep(Duration::from_millis(20));
 
         // Advance clock by 65 s -> Batch aged twice -> Interactive priority with earlier sequence!
         clock_ms.store(65_000, Ordering::SeqCst);
 
         let s_inter = Arc::clone(&sched);
-        let h_inter =
-            std::thread::spawn(move || s_inter.acquire(InferencePriority::Interactive).unwrap().0);
+        let h_inter = std::thread::spawn(move || {
+            s_inter
+                .acquire(InferencePriority::Interactive, || false)
+                .unwrap()
+                .0
+        });
         std::thread::sleep(Duration::from_millis(20));
 
         sched.release(r);

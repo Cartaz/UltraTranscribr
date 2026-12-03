@@ -66,36 +66,20 @@ impl AppPaths {
         Ok(())
     }
 
-    /// Resolves the project root containing `core/qwen_worker.py` and `.venv/bin/whisper-server`.
+    /// Directory holding `core/qwen_worker.py` and the `.venv` with the native runtimes.
+    /// Never the current directory: its Python code would be executed.
     pub fn discover_project_root() -> PathBuf {
-        if let Ok(explicit) = std::env::var("ULTRATRANSCRIBR_ROOT") {
-            let p = PathBuf::from(explicit);
-            if p.is_dir() {
-                return p;
-            }
+        let is_root = |dir: &Path| dir.join("core").join("qwen_worker.py").is_file();
+        let explicit = std::env::var_os("ULTRATRANSCRIBR_ROOT").map(PathBuf::from);
+        if let Some(dir) = explicit.filter(|d| d.is_dir()) {
+            return dir;
         }
-        if let Ok(cwd) = std::env::current_dir()
-            && cwd.join("core").join("qwen_worker.py").is_file()
-        {
-            return cwd;
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            for ancestor in exe.ancestors() {
-                if ancestor.join("core").join("qwen_worker.py").is_file() {
-                    return ancestor.to_path_buf();
-                }
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let prog = home.join("Programmi").join("UltraTranscribr");
-            if prog.is_dir() {
-                return prog;
-            }
-            let dev = home.join("Sviluppo").join("UltraTranscribr");
-            if dev.is_dir() {
-                return dev;
-            }
-        }
-        Path::new(".").to_path_buf()
+        let exe = std::env::current_exe().unwrap_or_default();
+        let installed = std::env::var_os("ULTRATRANSCRIBR_INSTALL_DIR").map(PathBuf::from);
+        exe.ancestors()
+            .map(Path::to_path_buf)
+            .chain(installed)
+            .find(|dir| is_root(dir))
+            .unwrap_or_else(|| exe.parent().map(Path::to_path_buf).unwrap_or_default())
     }
 }
