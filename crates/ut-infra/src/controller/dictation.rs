@@ -1,6 +1,6 @@
 //! Dictation: growing-window requests that type only words two hypotheses agree on.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,7 @@ struct DictationSession {
     stopping: CancellationToken,
     abort: CancellationToken,
     failed: AtomicBool,
+    loud_blocks: AtomicUsize,
     started: Instant,
     metrics: Mutex<DictationMetricsTracker>,
 }
@@ -87,6 +88,11 @@ impl DictationSession {
 
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    /// One loud block alone is more likely the click of a key.
+    fn heard_something(&self) -> bool {
+        self.loud_blocks.load(Ordering::SeqCst) > 1
     }
 
     fn stop(&self) {
@@ -148,6 +154,7 @@ impl AppController {
             stopping: CancellationToken::new(),
             abort: CancellationToken::new(),
             failed: AtomicBool::new(false),
+            loud_blocks: AtomicUsize::new(0),
             started: Instant::now(),
             metrics: Mutex::new(metrics),
         }))
@@ -166,6 +173,7 @@ impl AppController {
         if session.stopping.is_cancelled() {
             return;
         }
+        session.stopping.cancel();
         session.emit(DictationEvent::Finalizing);
         std::thread::spawn(move || session.stop());
     }
@@ -235,15 +243,24 @@ impl AppController {
 
     async fn dictate(self: &Arc<Self>, session: &Arc<DictationSession>) -> Result<(), String> {
         let cfg = &session.settings;
-        // A running server is used as it is (restarting it would hit a Live session), and a
-        // warm-up would only delay the first real request.
-        let prepared = self
-            .ensure_backend(cfg, cfg.vad_filter, true, false, &session.stopping)
-            .await;
-        if session.stopping.is_cancelled() {
-            return Ok(());
+        // Taken before looking at the server: nobody stops it while the microphone opens.
+        let _user = self.whisper.acquire_user();
+        // A download takes minutes: what is said meanwhile would be typed long after.
+        let missing_model = self
+            .whisper_models
+            .cached_model_path(&cfg.model_size)
+            .is_none()
+            || (cfg.vad_filter && self.whisper_models.cached_vad_path().is_none());
+        if missing_model && !self.whisper.is_external() && !self.whisper.is_running() {
+            let prepared = self
+                .ensure_backend(cfg, cfg.vad_filter, true, false, &session.stopping)
+                .await;
+            if session.stopping.is_cancelled() {
+                return Ok(());
+            }
+            prepared?;
         }
-        let _user = prepared?;
+        // Listens while the engine loads, or the first words would be lost.
         let (ctrl, opening) = (Arc::clone(self), Arc::clone(session));
         let listening = tokio::task::spawn_blocking(move || ctrl.open_dictation_capture(&opening))
             .await
@@ -251,7 +268,16 @@ impl AppController {
         if !listening {
             return Ok(());
         }
-        session.emit(DictationEvent::Listening);
+        if !session.stopping.is_cancelled() {
+            session.emit(DictationEvent::Listening);
+        }
+        // A running server is used as it is (restarting it would hit a Live session), and a
+        // warm-up would only delay the first real request.
+        let cancel = session.abort.child_token();
+        let engine = self.ensure_backend(cfg, cfg.vad_filter, true, false, &cancel);
+        if wait_engine(session, &cancel, engine).await?.is_none() {
+            return Ok(());
+        }
         self.dictation_loop(session).await
     }
 
@@ -277,6 +303,9 @@ impl AppController {
             CAPTURE_RATE,
             ProcessDefaults::SAMPLE_RATE,
             move |block| {
+                if rms_f32(block) >= ProcessDefaults::SILENCE_RMS_THRESHOLD {
+                    sink.loud_blocks.fetch_add(1, Ordering::SeqCst);
+                }
                 if let Err(e) = sink.buffer.put(block.to_vec()) {
                     tracing::error!("Coda audio dettatura non scrivibile: {e}");
                 }
@@ -322,8 +351,16 @@ impl AppController {
                 Some(chunk) => {
                     window.append(&chunk);
                     // One request covers everything captured while the previous one was running:
-                    // a request costs seconds on an iGPU, one per chunk would fall behind.
-                    while let Some(more) = session.buffer.get(Some(Duration::ZERO))? {
+                    // a request costs seconds on an iGPU, one per chunk would fall behind. Never
+                    // more than a whole window: a slow start leaves a long backlog.
+                    let limit = if window.audio.len() < WINDOW {
+                        WINDOW
+                    } else {
+                        HARD_CAP
+                    };
+                    while window.audio.len() < limit
+                        && let Some(more) = session.buffer.get(Some(Duration::ZERO))?
+                    {
                         window.append(&more);
                     }
                     if window.wants_request() {
@@ -384,6 +421,36 @@ impl AppController {
     }
 }
 
+/// `None` when there is nothing to transcribe: aborted, or ended before anything was said.
+async fn wait_engine<T>(
+    session: &DictationSession,
+    cancel: &CancellationToken,
+    engine: impl Future<Output = Result<T, String>>,
+) -> Result<Option<T>, String> {
+    tokio::pin!(engine);
+    let ready = tokio::select! {
+        ready = &mut engine => ready,
+        () = ended_in_silence(session) => {
+            cancel.cancel();
+            let _ = engine.await;
+            return Ok(None);
+        }
+    };
+    if session.abort.is_cancelled() {
+        return Ok(None);
+    }
+    ready.map(Some)
+}
+
+async fn ended_in_silence(session: &DictationSession) {
+    while !session.buffer.is_input_closed() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if session.heard_something() {
+        std::future::pending::<()>().await;
+    }
+}
+
 fn publish(session: &DictationSession, update: &StablePrefixUpdate) {
     if session.abort.is_cancelled() {
         return;
@@ -427,7 +494,10 @@ impl DictationWindow {
             &self.audio[self.audio.len() - self.since_request.min(self.audio.len())..]
         };
         if is_voiced(fresh) {
-            return true;
+            if self.committer.segment_is_empty() {
+                self.trim_leading_silence();
+            }
+            return is_final || self.audio.len() >= MIN_AUDIO;
         }
         if !is_final {
             self.since_request = 0;
@@ -547,6 +617,12 @@ mod tests {
         assert_eq!(w.audio.len(), SPEECH_MARGIN);
         w.append(&voice(1.0));
         assert!(w.prepare(false));
+
+        let mut backlog = DictationWindow::default();
+        backlog.append(&vec![0.0; RATE * 20]);
+        backlog.append(&voice(1.0));
+        assert!(backlog.prepare(false));
+        assert_eq!(backlog.audio.len(), RATE + SPEECH_MARGIN);
     }
 
     #[tokio::test]
@@ -571,6 +647,61 @@ mod tests {
             last = Some(event);
         }
         assert_eq!(last, Some(DictationEvent::Final("ciao a tutti".into())));
+    }
+
+    /// Transcribes 70 s captured before the engine was ready: requests made and last event.
+    async fn transcribe_backlog(reply: Option<Value>) -> (usize, Option<DictationEvent>) {
+        use crate::controller::test_support::{fixture, tone};
+        let f = fixture(vec![reply]).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = f.ctrl.new_dictation_session(tx).unwrap();
+        for _ in 0..140 {
+            session.buffer.put(tone(0.5)).unwrap();
+        }
+        session.buffer.close_input();
+        f.ctrl.dictation_loop(&session).await.unwrap();
+        let mut last = None;
+        while let Ok(event) = rx.try_recv() {
+            last = Some(event);
+        }
+        (f.requests.lock().unwrap().len(), last)
+    }
+
+    #[tokio::test]
+    async fn a_long_backlog_is_sent_one_window_at_a_time() {
+        use crate::controller::test_support::{segments_reply, text_reply};
+        let last = |text: &str| Some(DictationEvent::Final(text.to_string()));
+
+        let reply = segments_reply(&[(0.0, 20.0, " ciao"), (20.0, 25.0, " mondo")]);
+        let cut_at_segments = transcribe_backlog(reply).await;
+        assert_eq!(cut_at_segments, (4, last("ciao ciao ciao ciao mondo")));
+
+        // Without a boundary at 25 s, one more request reaches the hard cap.
+        let cut_at_cap = transcribe_backlog(text_reply("ciao")).await;
+        assert_eq!(cut_at_cap, (5, last("ciao ciao ciao")));
+    }
+
+    #[tokio::test]
+    async fn the_engine_is_awaited_only_for_something_said() {
+        use crate::controller::test_support::fixture;
+        let f = fixture(vec![]).await;
+        for heard in [true, false] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let session = f.ctrl.new_dictation_session(tx).unwrap();
+            session
+                .loud_blocks
+                .store(heard as usize * 3, Ordering::SeqCst);
+            session.stop();
+            let cancel = session.abort.child_token();
+            let engine = async {
+                tokio::select! {
+                    () = cancel.cancelled() => Err("annullato".to_string()),
+                    () = tokio::time::sleep(Duration::from_millis(300)) => Ok(()),
+                }
+            };
+            let ready = wait_engine(&session, &cancel, engine).await;
+            assert_eq!(ready, Ok(heard.then_some(())));
+        }
     }
 
     #[test]

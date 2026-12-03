@@ -38,8 +38,9 @@ In `push_to_talk` the final text is always inserted once, after the shortcut is 
 
 Initial defaults are deliberately isolated from normal Live:
 
+- the microphone is open from the activation, while a cold engine is still loading: what is said meanwhile is transcribed as soon as the engine is ready, even if the dictation has already ended (a load is cancelled if the dictation ends in silence; with a model still to download, listening starts when the engine is ready);
 - microphone capture chunk: 250 ms;
-- inference step: at least 750 ms of new audio; each request takes every chunk queued while the previous one ran, so the queue never grows while speaking;
+- inference step: at least 750 ms of new audio; each request takes every chunk queued while the previous one ran (up to one window), so the queue never grows while speaking;
 - growing Whisper window: from the first word; from 25 s it is committed up to the last Whisper segment boundary (from the request's own timestamps) and restarted with the rest, or closed whole at 29 s if Whisper found no boundary;
 - requests run only when the audio added since the previous one contains speech (two 100 ms frames above the silence threshold);
 - minimum audio before inference: 1 s;
