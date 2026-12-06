@@ -34,20 +34,89 @@ pub const FONT_BOLD: Font = Font {
 
 pub const FONT_MONO: Font = Font::MONOSPACE;
 
-/// Brand waveform SVG matching `Main.qml` lines 63-87 (`#ff6600`, 6 vertical rounded bars).
-pub const BRAND_WAVEFORM_SVG: &[u8] =
-    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <g stroke="#ff6600" stroke-width="1.8" stroke-linecap="round">
-    <line x1="4" y1="12" x2="6" y2="12"/>
-    <line x1="8" y1="7" x2="8" y2="17"/>
-    <line x1="11" y1="4" x2="11" y2="20"/>
-    <line x1="14" y1="8" x2="14" y2="16"/>
-    <line x1="17" y1="10" x2="17" y2="14"/>
-    <line x1="20" y1="12" x2="21" y2="12"/>
-  </g>
-</svg>"##;
-
 pub const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/ultratranscribr.svg");
+
+/// Crisp GPU-rendered brand waveform icon matching `Main.qml` lines 63-87 (`#ff6600`, 6 rounded bars)
+/// without invoking `resvg`/`fontdb::load_system_fonts()` at startup.
+struct BrandWaveform {
+    size: f32,
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for BrandWaveform {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(
+            Length::Fixed(self.size),
+            Length::Fixed(self.size),
+            Size::new(self.size, self.size),
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        // Exact line coordinates in the 24x24 viewBox with stroke-width 1.8 and round caps.
+        const BARS: [(f32, f32, f32, f32); 6] = [
+            (4.0, 12.0, 6.0, 12.0),
+            (8.0, 7.0, 8.0, 17.0),
+            (11.0, 4.0, 11.0, 20.0),
+            (14.0, 8.0, 14.0, 16.0),
+            (17.0, 10.0, 17.0, 14.0),
+            (20.0, 12.0, 21.0, 12.0),
+        ];
+        let bounds = layout.bounds();
+        let sx = bounds.width / 24.0;
+        let sy = bounds.height / 24.0;
+        let half_w = 0.9 * sx;
+        let half_h = 0.9 * sy;
+        let radius = half_w.min(half_h);
+        for (x1, y1, x2, y2) in BARS {
+            let left = bounds.x + x1.min(x2) * sx - half_w;
+            let top = bounds.y + y1.min(y2) * sy - half_h;
+            let right = bounds.x + x1.max(x2) * sx + half_w;
+            let bottom = bounds.y + y1.max(y2) * sy + half_h;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: left,
+                        y: top,
+                        width: (right - left).max(1.0),
+                        height: (bottom - top).max(1.0),
+                    },
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: radius.into(),
+                    },
+                    shadow: iced::Shadow::default(),
+                    snap: false,
+                },
+                Background::Color(ThemeTokens::ACCENT),
+            );
+        }
+    }
+}
+
+pub fn brand_waveform_icon<'a, M: 'a>(size: f32) -> Element<'a, M> {
+    Element::new(BrandWaveform { size })
+}
 
 /// Standard raised neumorphic card (`Card.qml`: padding 14, radius 22, spacing 9).
 pub fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> NeuSurface<'a, M> {

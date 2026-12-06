@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::widget::{self, svg};
+use iced::widget;
 use iced::{Size, window};
 use suite_dbus::tray::{SimpleTrayEvent, SimpleTrayHandle};
 use ut_core::languages::meeting_language;
@@ -388,7 +388,6 @@ pub struct AppState {
     pub window_size: Size,
     pub resized_at: Option<Instant>,
     pub view: NavView,
-    pub brand_svg: svg::Handle,
     pub tray: Option<SimpleTrayHandle>,
     pub closing: bool,
     pub dictation: DictationUi,

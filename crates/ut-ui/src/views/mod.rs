@@ -9,13 +9,13 @@ pub mod player;
 pub mod review;
 pub mod settings;
 
-use iced::widget::{Column, Stack, column, container, opaque, row, space, svg, text};
+use iced::widget::{Column, Stack, column, container, opaque, row, space, text};
 use iced::{Alignment, Background, Color, Element, Length, Padding, Shadow};
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
 use ut_core::constants::AppMeta;
 
 use crate::state::{AppState, Message, NavView};
-use crate::widgets::{FONT_BOLD, help_text, neu_btn, status_dot};
+use crate::widgets::{FONT_BOLD, brand_waveform_icon, help_text, neu_btn, status_dot};
 
 pub fn view_shell(state: &AppState) -> Element<'_, Message> {
     let sidebar = view_sidebar(state);
@@ -176,15 +176,11 @@ fn content<'a>(
 
 fn view_sidebar(state: &AppState) -> Element<'_, Message> {
     let logo_badge = neu_raised_soft(
-        container(
-            svg(state.brand_svg.clone())
-                .width(Length::Fixed(23.0))
-                .height(Length::Fixed(23.0)),
-        )
-        .width(Length::Fixed(34.0))
-        .height(Length::Fixed(40.0))
-        .center_x(Length::Fixed(34.0))
-        .center_y(Length::Fixed(40.0)),
+        container(brand_waveform_icon(23.0))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(40.0))
+            .center_x(Length::Fixed(34.0))
+            .center_y(Length::Fixed(40.0)),
     )
     .radius(13.0);
 

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iced::futures::channel::mpsc::Sender;
-use iced::widget::{self, svg};
+use iced::widget;
 use iced::{Element, Size, Subscription, Task, Theme, keyboard, window};
 use suite_dbus::DesktopNotifier;
 use suite_dbus::tray::{SimpleTrayConfig, spawn_simple_tray};
@@ -37,7 +37,7 @@ use crate::review::ReviewState;
 use crate::state::{
     AppState, Message, NavView, SettingInputs, meeting_language_or_default, source_key,
 };
-use crate::widgets::{APP_ICON_SVG, BRAND_WAVEFORM_SVG};
+use crate::widgets::APP_ICON_SVG;
 
 const MIN_WINDOW: Size = Size::new(1200.0, 800.0);
 const LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
@@ -257,7 +257,6 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         window_size,
         resized_at: None,
         view: NavView::Live,
-        brand_svg: svg::Handle::from_memory(BRAND_WAVEFORM_SVG.to_vec()),
         tray,
         closing: false,
         dictation: DictationUi::new(&settings, dictation_tx, injector_tx),
