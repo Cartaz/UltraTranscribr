@@ -135,6 +135,7 @@ pub struct ReviewState {
     editors: HashMap<usize, text_editor::Content>,
     pane_width: f32,
     heights: Vec<RowHeight>,
+    measured: Vec<bool>,
     offsets: Vec<f32>,
     list_offset: f32,
     index_offset: f32,
@@ -171,6 +172,7 @@ impl Default for ReviewState {
             editors: HashMap::new(),
             pane_width: 500.0,
             heights: Vec::new(),
+            measured: Vec::new(),
             offsets: vec![0.0],
             list_offset: 0.0,
             index_offset: 0.0,
@@ -310,7 +312,7 @@ impl ReviewState {
             };
         }
         self.loaded = loaded.map(Arc::new);
-        self.rebuild();
+        self.rebuild(None);
         notice
     }
 
@@ -321,12 +323,13 @@ impl ReviewState {
 
     fn replace(&mut self, loaded: Arc<LoadedMeeting>) {
         // An edit must not move to another segment; its draft stays stored for recovery.
-        if let Some(old) = &self.loaded {
+        let prev = self.loaded.clone();
+        if let Some(old) = &prev {
             self.edits
                 .retain(|&index, _| old.review_keys.get(index) == loaded.review_keys.get(index));
         }
         self.loaded = Some(loaded);
-        self.rebuild();
+        self.rebuild(prev.as_deref());
     }
 
     /// Keeps what is not stored yet before the segments on screen are replaced: text becomes a
@@ -361,7 +364,9 @@ impl ReviewState {
     }
 
     /// Refreshes everything derived from the loaded meeting.
-    fn rebuild(&mut self) {
+    /// When `prev` has the same segment count, only rows whose text or note changed are invalidated
+    /// instead of re-shaping all segments synchronously on the UI thread.
+    fn rebuild(&mut self, prev: Option<&LoadedMeeting>) {
         let mut ids = BTreeSet::new();
         if let Some(loaded) = &self.loaded {
             let is_speaker = |id: &str| id.starts_with("SPEAKER_");
@@ -392,14 +397,42 @@ impl ReviewState {
         } else {
             self.speakers.clear();
         }
-        self.timeline =
-            ReviewTimeline::from_intervals(self.segments().iter().map(|s| (s.start, s.end)));
         let count = self.segments().len();
+        let same_shape = prev.is_some_and(|old| {
+            old.metadata.review_segments.len() == count
+                && self.heights.len() == count
+                && self.measured.len() == count
+        });
+        if !same_shape {
+            self.timeline =
+                ReviewTimeline::from_intervals(self.segments().iter().map(|s| (s.start, s.end)));
+        }
         self.edits.retain(|index, _| *index < count);
         self.selected = self.selected.min(count.saturating_sub(1));
         self.editors.retain(|index, _| *index < count);
         self.sync_editors();
-        self.measure_all();
+
+        if same_shape && let Some(old) = prev {
+            let mut changed_indices = Vec::new();
+            let old_segs = &old.metadata.review_segments;
+            let new_segs = self.segments();
+            for i in 0..count {
+                if old_segs[i].text != new_segs[i].text
+                    || segment_note_differs(&old_segs[i], &new_segs[i])
+                {
+                    changed_indices.push(i);
+                }
+            }
+            if !changed_indices.is_empty() {
+                for i in changed_indices {
+                    self.heights[i] = self.estimate_row(i);
+                    self.measured[i] = false;
+                }
+                self.layout();
+            }
+        } else {
+            self.invalidate_heights();
+        }
     }
 
     /// Realigns open editors with text changed elsewhere (undo, reload).
@@ -416,8 +449,36 @@ impl ReviewState {
         }
     }
 
-    /// Keeps an editor ready for every row that can be drawn.
+    /// Measures any unmeasured rows in `range` using exact font shaping, updating layout if needed.
+    fn measure_range(&mut self, range: Range<usize>) -> bool {
+        let mut any_changed = false;
+        for index in range {
+            if index < self.measured.len() && !self.measured[index] {
+                let exact = self.measure_row(index);
+                self.measured[index] = true;
+                if (row_height(exact) - row_height(self.heights[index])).abs() > 0.5 {
+                    self.heights[index] = exact;
+                    any_changed = true;
+                }
+            }
+        }
+        if any_changed {
+            self.layout();
+        }
+        any_changed
+    }
+
+    /// Keeps an editor ready (and exact row heights measured) for every row that can be drawn.
     pub fn prepare_rows(&mut self) {
+        if self.mode != ReviewLayoutMode::Columns {
+            let initial = self.visible_rows();
+            if self.measure_range(initial) {
+                let updated = self.visible_rows();
+                self.measure_range(updated);
+            }
+        } else if self.selected < self.segments().len() {
+            self.measure_range(self.selected..self.selected + 1);
+        }
         let wanted: BTreeSet<usize> = match self.mode {
             ReviewLayoutMode::Columns => std::iter::once(self.selected)
                 .filter(|i| *i < self.segments().len())
@@ -438,7 +499,7 @@ impl ReviewState {
     pub fn set_pane_width(&mut self, width: f32) {
         if (self.pane_width - width).abs() >= 1.0 {
             self.pane_width = width;
-            self.measure_all();
+            self.invalidate_heights();
         }
     }
 
@@ -454,12 +515,30 @@ impl ReviewState {
         (self.pane_width - 2.0 * (ROW_PADDING + EDITOR_PADDING)).max(120.0)
     }
 
+    fn estimate_row(&self, index: usize) -> RowHeight {
+        let width = self.text_width();
+        let editor =
+            estimate_text_height(self.text_of(index), EDITOR_SIZE, width) + 2.0 * EDITOR_PADDING;
+        let note = self
+            .segments()
+            .get(index)
+            .filter(|s| has_segment_note(s))
+            .and_then(segment_note)
+            .map(|note| estimate_text_height(&note, NOTE_SIZE, width) + ROW_GAP)
+            .unwrap_or(0.0);
+        RowHeight {
+            editor: editor.max(EDITOR_MIN),
+            note,
+        }
+    }
+
     fn measure_row(&self, index: usize) -> RowHeight {
         let width = self.text_width();
         let editor = measure(self.text_of(index), EDITOR_SIZE, width) + 2.0 * EDITOR_PADDING;
         let note = self
             .segments()
             .get(index)
+            .filter(|s| has_segment_note(s))
             .and_then(segment_note)
             .map(|note| measure(&note, NOTE_SIZE, width) + ROW_GAP)
             .unwrap_or(0.0);
@@ -469,10 +548,11 @@ impl ReviewState {
         }
     }
 
-    fn measure_all(&mut self) {
-        self.heights = (0..self.segments().len())
-            .map(|index| self.measure_row(index))
-            .collect();
+    fn invalidate_heights(&mut self) {
+        let count = self.segments().len();
+        self.heights = (0..count).map(|index| self.estimate_row(index)).collect();
+        self.measured.clear();
+        self.measured.resize(count, false);
         self.layout();
     }
 
@@ -602,6 +682,9 @@ impl ReviewState {
             self.edits.insert(index, text);
         }
         self.heights[index] = self.measure_row(index);
+        if index < self.measured.len() {
+            self.measured[index] = true;
+        }
         self.layout();
         Task::batch([self.schedule_checkpoint(), self.schedule_save()])
     }
@@ -937,6 +1020,37 @@ fn content_text(content: &text_editor::Content) -> String {
 
 fn row_height(row: RowHeight) -> f32 {
     2.0 * ROW_PADDING + ROW_HEADER + ROW_GAP + row.editor + row.note
+}
+
+fn estimate_text_height(content: &str, size: f32, width: f32) -> f32 {
+    let line_height = size * 1.3;
+    let chars_per_line = (width / (size * 0.50)).floor().max(1.0) as usize;
+    let mut lines: usize = 0;
+    for raw_line in content.split('\n') {
+        let len = raw_line.chars().count();
+        lines += if len == 0 {
+            1
+        } else {
+            len.div_ceil(chars_per_line)
+        };
+    }
+    lines.max(1) as f32 * line_height
+}
+
+#[inline]
+fn has_segment_note(seg: &ReviewSegment) -> bool {
+    seg.uncertain
+        || seg.overlap_speakers.len() > 1
+        || !seg.alignment_warnings.is_empty()
+        || seg.quality_issues.is_some()
+}
+
+#[inline]
+fn segment_note_differs(a: &ReviewSegment, b: &ReviewSegment) -> bool {
+    a.uncertain != b.uncertain
+        || a.overlap_speakers != b.overlap_speakers
+        || a.alignment_warnings != b.alignment_warnings
+        || a.quality_issues != b.quality_issues
 }
 
 fn measure(content: &str, size: f32, width: f32) -> f32 {
