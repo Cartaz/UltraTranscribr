@@ -274,6 +274,15 @@ impl ReviewState {
         loaded: Option<LoadedMeeting>,
         quality_notice: bool,
     ) -> Option<&'static str> {
+        self.open_arc(loaded.map(Arc::new), quality_notice)
+    }
+
+    /// Loads an `Arc`-wrapped meeting (e.g. returned from a background reader) without re-wrapping.
+    pub fn open_arc(
+        &mut self,
+        loaded: Option<Arc<LoadedMeeting>>,
+        quality_notice: bool,
+    ) -> Option<&'static str> {
         self.edits.clear();
         self.name_drafts.clear();
         self.queue.clear();
@@ -311,7 +320,7 @@ impl ReviewState {
                 None
             };
         }
-        self.loaded = loaded.map(Arc::new);
+        self.loaded = loaded;
         self.rebuild(None);
         notice
     }

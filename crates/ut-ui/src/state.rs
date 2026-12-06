@@ -18,6 +18,7 @@ use ut_infra::controller::{
     MeetingRuntimeSnapshot, MeetingSourceSpec, ModelOperation,
 };
 use ut_infra::history_store::RecoveryAudioEntry;
+use ut_infra::meeting_store::LoadedMeeting;
 use ut_infra::portal_dictation::{InjectorEvent, PortalHub, PortalShortcutEvent};
 use ut_infra::whisper_models::WhisperModelInfo;
 use ut_infra::xpu_worker::QwenModelsStatus;
@@ -248,6 +249,7 @@ pub enum Message {
     BatchCancel,
     BatchClear,
     MeetingSelect(String),
+    MeetingLoaded(u64, String, Option<Arc<LoadedMeeting>>, bool),
     Review(ReviewMsg),
     Player(PlayerTarget, PlayerMsg),
 
@@ -422,6 +424,7 @@ pub struct AppState {
     pub qwen: QwenModelsStatus,
     pub review: ReviewState,
     pub meeting_audio: Option<PathBuf>,
+    pub meeting_load_seq: u64,
     pub meeting_scroll: widget::Id,
 
     pub history_query: String,

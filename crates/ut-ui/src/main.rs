@@ -289,6 +289,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         qwen: controller.qwen_status(),
         review: ReviewState::default(),
         meeting_audio: None,
+        meeting_load_seq: 0,
         meeting_scroll: widget::Id::unique(),
         history_query: String::new(),
         history: Vec::new(),
@@ -314,7 +315,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
     if state.capture.as_ref().is_some_and(|c| c.populated)
         && let Some(meeting) = capture::populate(&mut state)
     {
-        tasks.push(update::open_meeting(&mut state, &meeting));
+        tasks.push(update::open_meeting_sync(&mut state, &meeting));
         state.toast = None;
     }
 

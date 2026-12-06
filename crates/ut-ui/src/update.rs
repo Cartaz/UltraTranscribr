@@ -392,6 +392,12 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 None => open_meeting(state, &id),
             }
         }
+        Message::MeetingLoaded(seq, id, loaded, doubtful) => {
+            if seq != state.meeting_load_seq {
+                return Task::none();
+            }
+            apply_loaded_meeting(state, &id, loaded, doubtful)
+        }
         Message::Review(message) => review(state, message),
         Message::Player(target, message) => {
             player(state, target, message);
@@ -893,19 +899,54 @@ fn start_meeting(state: &mut AppState) -> Task<Message> {
     )
 }
 
+/// Loads a meeting off the UI thread so parsing large JSON files never blocks a 120Hz frame.
 pub fn open_meeting(state: &mut AppState, id: &str) -> Task<Message> {
+    state.meeting_load_seq = state.meeting_load_seq.wrapping_add(1);
+    let seq = state.meeting_load_seq;
     let ctrl = Arc::clone(&state.controller);
-    let loaded = ctrl.get_meeting(id);
-    if loaded.is_none() {
-        state.notify("Riunione non trovata.");
-    }
+    let target = id.to_string();
+    let id_for_msg = target.clone();
+    background(
+        move || {
+            let loaded = ctrl.get_meeting(&target).map(Arc::new);
+            let doubtful = ctrl
+                .history
+                .read_quality_issues(&target)
+                .iter()
+                .any(|issue| !is_recovered(issue));
+            (loaded, doubtful)
+        },
+        move |res| {
+            let (loaded, doubtful) = res.unwrap_or((None, false));
+            Message::MeetingLoaded(seq, id_for_msg, loaded, doubtful)
+        },
+    )
+}
+
+#[cfg(feature = "capture")]
+pub fn open_meeting_sync(state: &mut AppState, id: &str) -> Task<Message> {
+    let ctrl = Arc::clone(&state.controller);
+    let loaded = ctrl.get_meeting(id).map(Arc::new);
     let doubtful = ctrl
         .history
         .read_quality_issues(id)
         .iter()
         .any(|issue| !is_recovered(issue));
+    apply_loaded_meeting(state, id, loaded, doubtful)
+}
+
+fn apply_loaded_meeting(
+    state: &mut AppState,
+    id: &str,
+    loaded: Option<Arc<ut_infra::meeting_store::LoadedMeeting>>,
+    doubtful: bool,
+) -> Task<Message> {
+    let ctrl = Arc::clone(&state.controller);
+    if loaded.is_none() {
+        state.notify("Riunione non trovata.");
+    }
     let reopened = state.review.id() == Some(id);
-    if let Some(notice) = state.review.open(loaded, doubtful) {
+    if let Some(notice) = state.review.open_arc(loaded, doubtful) {
         state.notify(notice);
     }
     let mut tasks = Vec::new();
