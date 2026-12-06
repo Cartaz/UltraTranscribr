@@ -2,10 +2,22 @@
 //! (`Card.qml`, `CardHead.qml`, `NeuButton.qml`, `NeuToggle.qml`, `NeuProgress.qml`,
 //! `NeuField.qml`, `NeuCombo.qml`, `Metric.qml`, `EmptyState.qml`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::text::{self as adv_text, Paragraph as _};
+use iced::advanced::widget::{Tree, tree};
+use iced::advanced::{Clipboard, Shell, Widget};
 use iced::widget::{
     Column, Row, button, column, container, pick_list, row, slider, text, text_editor, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Pixels, Point,
+    Rectangle, Size, alignment, mouse,
+};
 use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_strong, styles};
 
 pub const COLOR_MUTED_DARK: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 90.0 / 255.0);
@@ -554,4 +566,360 @@ pub fn segment_editor(_theme: &iced::Theme, status: text_editor::Status) -> text
             ..ThemeTokens::ACCENT
         },
     }
+}
+
+// ---- Viewport-virtualized read-only text widget (bounded LRU paragraph cache) ----
+
+type RenderParagraph = <iced::Renderer as adv_text::Renderer>::Paragraph;
+
+const VIRTUAL_CHUNK_MAX_BYTES: usize = 512;
+const VIRTUAL_PARAGRAPH_LRU_MAX: usize = 96;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ChunkCacheKey {
+    hash: u64,
+    len: usize,
+    width_px: u32,
+    size_tenths: u16,
+    mono: bool,
+}
+
+struct VirtualTextState {
+    content_hash: u64,
+    content_len: usize,
+    width_px: u32,
+    size_tenths: u16,
+    mono: bool,
+    chunks: Vec<Range<usize>>,
+    chunk_hashes: Vec<u64>,
+    offsets: Vec<f32>,
+    total_height: f32,
+    cache: HashMap<ChunkCacheKey, (u64, RenderParagraph)>,
+    tick: u64,
+}
+
+impl Default for VirtualTextState {
+    fn default() -> Self {
+        Self {
+            content_hash: 0,
+            content_len: usize::MAX,
+            width_px: 0,
+            size_tenths: 0,
+            mono: false,
+            chunks: Vec::new(),
+            chunk_hashes: Vec::new(),
+            offsets: vec![0.0],
+            total_height: 0.0,
+            cache: HashMap::new(),
+            tick: 0,
+        }
+    }
+}
+
+#[inline]
+fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in chunks.remainder() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ (bytes.len() as u64)
+}
+
+fn split_virtual_chunks(content: &str) -> Vec<Range<usize>> {
+    let bytes = content.as_bytes();
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            push_wrapped_chunks(content, start..idx, &mut chunks);
+            start = idx + 1;
+        }
+    }
+    if start <= bytes.len() {
+        push_wrapped_chunks(content, start..bytes.len(), &mut chunks);
+    }
+    chunks
+}
+
+fn push_wrapped_chunks(content: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
+    let mut start = range.start;
+    let end = range.end;
+    if end - start <= VIRTUAL_CHUNK_MAX_BYTES {
+        out.push(start..end);
+        return;
+    }
+    let bytes = content.as_bytes();
+    while start < end {
+        let max_end = (start + VIRTUAL_CHUNK_MAX_BYTES).min(end);
+        if max_end == end {
+            out.push(start..end);
+            break;
+        }
+        // Walk back to a UTF-8 char boundary, then prefer a whitespace split.
+        let mut split = max_end;
+        while split > start && !content.is_char_boundary(split) {
+            split -= 1;
+        }
+        let mut ws = split;
+        while ws > start + 128 && bytes[ws - 1] != b' ' && bytes[ws - 1] != b'\t' {
+            ws -= 1;
+        }
+        let cut = if ws > start + 128 { ws } else { split };
+        let cut = cut.max(start + 1);
+        out.push(start..cut);
+        start = cut;
+    }
+}
+
+impl VirtualTextState {
+    fn sync_layout(&mut self, content: &str, width: f32, size: f32, mono: bool) {
+        let width_px = width.round().max(60.0) as u32;
+        let size_tenths = (size * 10.0).round() as u16;
+        let hash = fast_hash_bytes(content.as_bytes());
+        if self.content_hash == hash
+            && self.content_len == content.len()
+            && self.width_px == width_px
+            && self.size_tenths == size_tenths
+            && self.mono == mono
+        {
+            return;
+        }
+        if self.width_px != width_px || self.size_tenths != size_tenths || self.mono != mono {
+            self.cache.clear();
+        }
+        self.content_hash = hash;
+        self.content_len = content.len();
+        self.width_px = width_px;
+        self.size_tenths = size_tenths;
+        self.mono = mono;
+
+        self.chunks = split_virtual_chunks(content);
+        self.chunk_hashes.clear();
+        self.chunk_hashes.reserve(self.chunks.len());
+        self.offsets.clear();
+        self.offsets.reserve(self.chunks.len() + 1);
+        self.offsets.push(0.0);
+
+        let line_h = size * 1.3;
+        let char_factor = if mono { 0.60 } else { 0.50 };
+        let chars_per_line = (width / (size * char_factor)).floor().max(1.0) as usize;
+        let mut y = 0.0_f32;
+        for range in &self.chunks {
+            let slice = &content[range.clone()];
+            self.chunk_hashes.push(fast_hash_bytes(slice.as_bytes()));
+            let mut lines: usize = 0;
+            for raw_line in slice.split('\n') {
+                let chars = if raw_line.is_ascii() {
+                    raw_line.len()
+                } else {
+                    raw_line.chars().count()
+                };
+                lines += if chars == 0 {
+                    1
+                } else {
+                    chars.div_ceil(chars_per_line)
+                };
+            }
+            y += lines.max(1) as f32 * line_h;
+            self.offsets.push(y);
+        }
+        self.total_height = y.max(line_h);
+    }
+
+    fn get_or_shape(
+        &mut self,
+        idx: usize,
+        content: &str,
+        width: f32,
+        size: f32,
+        font: Font,
+    ) -> &RenderParagraph {
+        let range = self.chunks[idx].clone();
+        let slice = &content[range];
+        let key = ChunkCacheKey {
+            hash: self.chunk_hashes[idx],
+            len: slice.len(),
+            width_px: self.width_px,
+            size_tenths: self.size_tenths,
+            mono: self.mono,
+        };
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if self.cache.contains_key(&key) {
+            let entry = self.cache.get_mut(&key).unwrap();
+            entry.0 = tick;
+            return &entry.1;
+        }
+        if self.cache.len() >= VIRTUAL_PARAGRAPH_LRU_MAX
+            && let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+        {
+            self.cache.remove(&oldest);
+        }
+        let para = RenderParagraph::with_text(adv_text::Text {
+            content: slice,
+            bounds: Size::new(width, f32::INFINITY),
+            size: Pixels(size),
+            line_height: adv_text::LineHeight::default(),
+            font,
+            align_x: adv_text::Alignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: adv_text::Shaping::Auto,
+            wrapping: adv_text::Wrapping::Word,
+        });
+        self.cache.insert(key, (tick, para));
+        &self.cache.get(&key).unwrap().1
+    }
+}
+
+/// Read-only viewport-virtualized text widget that shapes only the lines visible inside its
+/// parent `scrollable` viewport, keeping layout O(lines) and memory bounded via an LRU cache.
+pub struct VirtualText<'a> {
+    content: &'a str,
+    size: f32,
+    font: Font,
+    color: Color,
+    anchor_bottom: bool,
+}
+
+impl<'a> VirtualText<'a> {
+    pub fn new(content: &'a str, size: f32, font: Font, color: Color) -> Self {
+        Self {
+            content,
+            size,
+            font,
+            color,
+            anchor_bottom: false,
+        }
+    }
+
+    pub fn anchor_bottom(mut self, enabled: bool) -> Self {
+        self.anchor_bottom = enabled;
+        self
+    }
+}
+
+impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualText<'a> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<RefCell<VirtualTextState>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(RefCell::new(VirtualTextState::default()))
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max_w = limits.max().width.max(60.0);
+        let mono = self.font == FONT_MONO;
+        let state_cell = tree.state.downcast_ref::<RefCell<VirtualTextState>>();
+        let total_h = {
+            let mut st = state_cell.borrow_mut();
+            st.sync_layout(self.content, max_w, self.size, mono);
+            st.total_height
+        };
+        layout::Node::new(limits.resolve(
+            Length::Fill,
+            Length::Shrink,
+            Size::new(max_w, total_h),
+        ))
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::text::Renderer as TextRenderer;
+
+        let bounds = layout.bounds();
+        let state_cell = tree.state.downcast_ref::<RefCell<VirtualTextState>>();
+        let mut st = state_cell.borrow_mut();
+        let count = st.chunks.len();
+        if count == 0 {
+            return;
+        }
+        let line_h = self.size * 1.3;
+        let vis_top = (viewport.y - bounds.y).max(0.0);
+        let vis_bot = (viewport.y + viewport.height - bounds.y).max(vis_top);
+
+        if self.anchor_bottom && vis_bot >= bounds.height - 2.0 {
+            let mut cur_y = bounds.y + bounds.height;
+            for idx in (0..count).rev() {
+                if cur_y < viewport.y - line_h {
+                    break;
+                }
+                let para = st.get_or_shape(idx, self.content, bounds.width, self.size, self.font);
+                let h = para.min_bounds().height.max(line_h);
+                cur_y -= h;
+                if cur_y + h >= viewport.y && cur_y <= viewport.y + viewport.height {
+                    renderer.fill_paragraph(para, Point::new(bounds.x, cur_y), self.color, *viewport);
+                }
+            }
+        } else {
+            let first = st
+                .offsets
+                .partition_point(|y| *y <= vis_top)
+                .saturating_sub(1)
+                .min(count - 1);
+            let mut cur_y = bounds.y + st.offsets[first];
+            for idx in first..count {
+                if cur_y > viewport.y + viewport.height + 2.0 {
+                    break;
+                }
+                let para = st.get_or_shape(idx, self.content, bounds.width, self.size, self.font);
+                let h = para.min_bounds().height.max(line_h);
+                if cur_y + h >= viewport.y {
+                    renderer.fill_paragraph(para, Point::new(bounds.x, cur_y), self.color, *viewport);
+                }
+                cur_y += h;
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        _event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        _shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+    }
+}
+
+impl<'a, Message: 'a> From<VirtualText<'a>> for Element<'a, Message> {
+    fn from(widget: VirtualText<'a>) -> Self {
+        Element::new(widget)
+    }
+}
+
+pub fn virtual_text<'a>(content: &'a str, size: f32, font: Font, color: Color) -> VirtualText<'a> {
+    VirtualText::new(content, size, font, color)
 }

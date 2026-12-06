@@ -20,6 +20,7 @@ use crate::views::player;
 use crate::widgets::{
     COLOR_SEG_ACTIVE, COLOR_SEG_BG, FONT_BOLD, accent_help, card, card_head, compact_action,
     empty_state, field_label, help_text, neu_btn, neu_combo, neu_field, segment_editor,
+    virtual_text,
 };
 
 const LIST_PADDING: Padding = Padding {
@@ -210,9 +211,14 @@ fn plain_button(_: &iced::Theme, _: button::Status) -> button::Style {
 fn text_box(content: &str) -> Element<'_, Message> {
     neu_inset(
         scrollable(
-            container(text(content).size(13).color(ThemeTokens::TEXT))
-                .padding(10)
-                .width(Length::Fill),
+            container(virtual_text(
+                content,
+                13.0,
+                iced::Font::DEFAULT,
+                ThemeTokens::TEXT,
+            ))
+            .padding(10)
+            .width(Length::Fill),
         )
         .style(styles::neu_scrollbar)
         .height(Length::Fixed(180.0)),

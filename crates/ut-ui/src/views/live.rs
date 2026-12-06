@@ -1,7 +1,7 @@
 //! Live transcription page.
 
 use iced::widget::{Column, column, container, row, scrollable, text, text_input};
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Element, Font, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles};
 use ut_core::languages::{LANGUAGES, language_name, source_name, status_name};
 use ut_infra::controller::LiveSessionSnapshot;
@@ -9,6 +9,7 @@ use ut_infra::controller::LiveSessionSnapshot;
 use crate::state::{AppState, ChoiceItem, Message};
 use crate::widgets::{
     accent_help, card, card_head, empty_state, field_label, help_text, neu_btn, neu_combo,
+    virtual_text,
 };
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -235,24 +236,22 @@ fn view_session<'a>(state: &'a AppState, sess: &'a LiveSessionSnapshot) -> Eleme
     }
     let body = column![header, status].spacing(10).width(Length::Fill);
 
+    let transcript_inner: Element<'_, Message> = if sess.text.is_empty() {
+        text("In attesa di parlato…")
+            .size(14)
+            .color(ThemeTokens::TEXT)
+            .into()
+    } else {
+        virtual_text(sess.text.as_str(), 14.0, Font::DEFAULT, ThemeTokens::TEXT)
+            .anchor_bottom(true)
+            .into()
+    };
     let transcript = neu_inset(
-        scrollable(
-            container(
-                text(if sess.text.is_empty() {
-                    "In attesa di parlato…"
-                } else {
-                    sess.text.as_str()
-                })
-                .size(14)
-                .color(ThemeTokens::TEXT),
-            )
-            .padding(12)
+        scrollable(container(transcript_inner).padding(12).width(Length::Fill))
+            .anchor_bottom()
+            .style(styles::neu_scrollbar)
+            .height(Length::Fixed(230.0))
             .width(Length::Fill),
-        )
-        .anchor_bottom()
-        .style(styles::neu_scrollbar)
-        .height(Length::Fixed(230.0))
-        .width(Length::Fill),
     )
     .radius(ThemeTokens::CONTROL_RADIUS)
     .width(Length::Fill);

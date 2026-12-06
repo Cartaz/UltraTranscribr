@@ -1,7 +1,7 @@
 //! File transcription page.
 
 use iced::widget::{Column, column, container, row, scrollable, text};
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Element, Font, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, styles};
 use ut_core::languages::{LANGUAGES, language_name, model_name, status_name};
 use ut_infra::controller::FileJob;
@@ -9,7 +9,7 @@ use ut_infra::controller::FileJob;
 use crate::state::{AppState, ChoiceItem, Message};
 use crate::widgets::{
     COLOR_MUTED_DARK, FONT_BOLD, accent_help, card, card_head, empty_state, field_label, help_text,
-    neu_btn, neu_combo, neu_field, neu_progress, neu_toggle,
+    neu_btn, neu_combo, neu_field, neu_progress, neu_toggle, virtual_text,
 };
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -180,10 +180,14 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .color(COLOR_MUTED_DARK)
             .into()
     } else {
-        text(state.file.text.as_str())
-            .size(14)
-            .color(ThemeTokens::TEXT)
-            .into()
+        virtual_text(
+            state.file.text.as_str(),
+            14.0,
+            Font::DEFAULT,
+            ThemeTokens::TEXT,
+        )
+        .anchor_bottom(true)
+        .into()
     };
 
     let transcript_card = card(
