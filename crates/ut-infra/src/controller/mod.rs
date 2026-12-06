@@ -150,17 +150,18 @@ impl AppController {
         let _ = self
             .history
             .migrate_legacy_session_names(&self.paths.data_dir.join("session-names.json"));
-        let cleaned = cleanup_stale_routes(&self.paths.audio_routes_path);
-        if cleaned > 0 {
-            self.log_buffer
-                .info(format!("Ripuliti {cleaned} sink virtuali obsoleti"));
-        }
         let controller = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("ut-startup-recovery".to_string())
             .spawn(move || {
                 controller.recover_orphaned_recordings();
                 controller.prune_archives();
+                let cleaned = cleanup_stale_routes(&controller.paths.audio_routes_path);
+                if cleaned > 0 {
+                    controller
+                        .log_buffer
+                        .info(format!("Ripuliti {cleaned} sink virtuali obsoleti"));
+                }
             });
         if let Err(e) = spawned {
             tracing::error!("Recupero all'avvio non eseguito: {e}");
