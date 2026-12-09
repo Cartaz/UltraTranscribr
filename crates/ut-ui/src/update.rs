@@ -29,7 +29,7 @@ const SETTINGS_PENDING: &str = "Salva le impostazioni modificate prima di avviar
 pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     let task = handle(state, message);
     if state.view == NavView::Meeting {
-        state.sync_review_rows();
+        return Task::batch([task, state.sync_review_rows()]);
     }
     task
 }
@@ -386,6 +386,8 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             // This choice replaces any meeting still being read.
             state.meeting_load.cancel();
             if state.review.id() == Some(id.as_str()) && !state.review.is_settled() {
+                // Staying here also withdraws a switch still waiting for the save.
+                state.review.cancel_pending_open();
                 return Task::none();
             }
             let ctrl = Arc::clone(&state.controller);
@@ -416,7 +418,8 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             // Something was typed while the meeting was read: it must not be discarded.
             let ctrl = Arc::clone(&state.controller);
             if same {
-                reload_unsettled(state, &id)
+                // The meeting is on screen and being edited: the copy read adds nothing.
+                Task::none()
             } else {
                 state
                     .review
@@ -752,7 +755,7 @@ fn tick(state: &mut AppState) -> Task<Message> {
         let settled = state.review.is_settled();
         if completed && settled && (free || state.view != NavView::Meeting) {
             tasks.push(open_meeting(state, &id));
-        } else if completed && free && !settled {
+        } else if completed && !settled && state.review.id() == Some(id.as_str()) {
             // The segments on screen no longer exist.
             tasks.push(reload_unsettled(state, &id));
         }

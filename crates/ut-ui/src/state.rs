@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::widget;
-use iced::{Size, window};
+use iced::{Size, Task, window};
 use suite_dbus::tray::{SimpleTrayEvent, SimpleTrayHandle};
 use ut_core::languages::meeting_language;
 use ut_core::models::{RecordingInfo, TranscriptSession, TranscriptSessionSummary, session_title};
@@ -604,10 +604,10 @@ impl AppState {
             - 4.0
     }
 
-    pub fn sync_review_rows(&mut self) {
+    pub fn sync_review_rows(&mut self) -> Task<Message> {
         let width = self.review_pane_width();
         self.review.set_pane_width(width);
-        self.review.prepare_rows();
+        self.review.prepare_rows()
     }
 
     pub fn select_history(&mut self, id: &str, profile: &str) {

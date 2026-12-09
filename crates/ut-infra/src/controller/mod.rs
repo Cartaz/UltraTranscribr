@@ -90,14 +90,22 @@ impl StartupGate {
         self.changed.notify_all();
     }
 
-    /// Returns whether the step finished within `timeout`.
-    fn wait(&self, timeout: Duration) -> bool {
-        let guard = locked(&self.done);
-        let (guard, _) = self
-            .changed
-            .wait_timeout_while(guard, timeout, |done| !*done)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard
+    /// Returns whether the step finished within `timeout`; gives up early once `cancel` fires.
+    fn wait(&self, timeout: Duration, cancel: &CancellationToken) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = locked(&self.done);
+        while !*done && !cancel.is_cancelled() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            done = self
+                .changed
+                .wait_timeout(done, left.min(Duration::from_millis(50)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        *done
     }
 }
 
@@ -366,8 +374,9 @@ impl AppController {
         settings: &Settings,
         source: &str,
         selected: &str,
+        cancel: &CancellationToken,
     ) -> Result<live::ResolvedInput, String> {
-        if source == "application" && !self.stale_routes.wait(STALE_ROUTES_WAIT) {
+        if source == "application" && !self.stale_routes.wait(STALE_ROUTES_WAIT, cancel) {
             // The cleanup still running would unload the new sink.
             return Err(
                 "Pulizia dei sink virtuali ancora in corso: riprova tra qualche secondo"
@@ -529,14 +538,25 @@ mod startup_gate_tests {
     #[test]
     fn a_route_waits_for_the_startup_cleanup() {
         let gate = Arc::new(StartupGate::default());
-        assert!(!gate.wait(Duration::from_millis(10)));
+        let never = CancellationToken::new();
+        assert!(!gate.wait(Duration::from_millis(10), &never));
         let opener = Arc::clone(&gate);
         let cleanup = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             opener.open();
         });
-        assert!(gate.wait(Duration::from_secs(5)));
+        assert!(gate.wait(Duration::from_secs(5), &never));
         cleanup.join().unwrap();
-        assert!(gate.wait(Duration::ZERO));
+        assert!(gate.wait(Duration::ZERO, &never));
+    }
+
+    #[test]
+    fn a_stopped_capture_does_not_wait_for_the_cleanup() {
+        let gate = StartupGate::default();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let started = Instant::now();
+        assert!(!gate.wait(Duration::from_secs(5), &stop));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

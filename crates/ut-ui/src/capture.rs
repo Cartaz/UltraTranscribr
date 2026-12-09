@@ -237,7 +237,7 @@ pub fn update(state: &mut AppState, message: CaptureMsg) -> Option<Task<Message>
                 }
                 _ => state.view = NavView::Live,
             }
-            state.sync_review_rows();
+            let _ = state.sync_review_rows();
             let scroll = iced::widget::operation::scroll_to(
                 state.meeting_scroll.clone(),
                 scrollable::AbsoluteOffset { x: 0.0, y: scroll },

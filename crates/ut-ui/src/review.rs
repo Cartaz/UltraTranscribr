@@ -498,12 +498,38 @@ impl ReviewState {
     }
 
     /// Keeps an editor ready (and exact row heights measured) for every row that can be drawn.
-    pub fn prepare_rows(&mut self) {
+    ///
+    /// Rows measured above the top of the list change its scroll range: the list is scrolled by
+    /// the same amount (the returned task), so the rows on screen stay where they are.
+    pub fn prepare_rows(&mut self) -> Task<Message> {
+        let mut scroll = Task::none();
         if self.mode != ReviewLayoutMode::Columns {
-            let initial = self.visible_rows();
-            if self.measure_range(initial) {
-                let updated = self.visible_rows();
-                self.measure_range(updated);
+            let before = self.list_offset;
+            let anchor = (before > 0.0).then(|| {
+                let row = self
+                    .offsets
+                    .partition_point(|y| *y <= before)
+                    .saturating_sub(1);
+                (row, before - self.offsets[row])
+            });
+            for _ in 0..3 {
+                let rows = self.visible_rows();
+                if !self.measure_range(rows) {
+                    break;
+                }
+                if let Some((row, into)) = anchor {
+                    let max = (self.offsets.last().copied().unwrap_or(0.0) - LIST_HEIGHT).max(0.0);
+                    self.list_offset = (self.offsets[row] + into).min(max);
+                }
+            }
+            if (self.list_offset - before).abs() > 0.5 {
+                scroll = widget::operation::scroll_to(
+                    self.list_id.clone(),
+                    scrollable::AbsoluteOffset {
+                        x: 0.0,
+                        y: self.list_offset,
+                    },
+                );
             }
         } else if self.selected < self.segments().len() {
             self.measure_range(self.selected..self.selected + 1);
@@ -521,6 +547,7 @@ impl ReviewState {
                 self.editors.insert(index, content);
             }
         }
+        scroll
     }
 
     // ---- Geometry ----
@@ -834,6 +861,10 @@ impl ReviewState {
                 ))
             },
         )
+    }
+
+    pub fn cancel_pending_open(&mut self) {
+        self.pending_open = None;
     }
 
     /// Opens another meeting as soon as the edits of this one are stored.
@@ -1256,7 +1287,7 @@ mod tests {
             .unwrap();
         let mut review = ReviewState::default();
         review.open(ctrl.get_meeting(&id), false);
-        review.prepare_rows();
+        let _ = review.prepare_rows();
         Fixture {
             _dir: dir,
             ctrl,
@@ -1485,7 +1516,7 @@ mod tests {
             let height: f32 = rows.clone().map(|i| f.review.row_height(i) + 8.0).sum();
             let drawn = f.review.space_before(&rows) + height + f.review.space_after(&rows);
             assert!((drawn - total).abs() < 1.0, "the scroll range is stable");
-            f.review.prepare_rows();
+            let _ = f.review.prepare_rows();
             assert!(rows.clone().all(|i| f.review.editor(i).is_some()));
             seen.extend(rows);
             y += LIST_HEIGHT;
@@ -1507,6 +1538,27 @@ mod tests {
         let _ = f.review.set_position(0.5);
         assert_eq!(f.review.active, vec![0]);
         assert_eq!(f.review.selected, 150);
+    }
+
+    #[test]
+    fn rows_measured_above_the_view_do_not_move_the_rows_on_screen() {
+        let mut f = fixture(200);
+        // Wide letters: the estimate is short of the real height.
+        let segments = (0..200).map(|i| segment(i, &"WWWW ".repeat(30))).collect();
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
+        let row = 120;
+        f.review.list_offset = f.review.offsets[row] + 5.0;
+        let estimated = f.review.list_offset;
+        let _ = f.review.prepare_rows();
+        assert!(
+            (f.review.list_offset - estimated).abs() > 1.0,
+            "rows above were measured taller"
+        );
+        assert!((f.review.list_offset - (f.review.offsets[row] + 5.0)).abs() < 0.5);
     }
 
     #[test]
@@ -1549,7 +1601,7 @@ mod tests {
             .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
             .unwrap();
         f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
-        f.review.prepare_rows();
+        let _ = f.review.prepare_rows();
         assert_eq!(f.review.text_of(1), "Intervento 1");
         assert!(f.review.row_height(1) < draft_height);
         assert_eq!(f.review.row_height(1), row_height(f.review.measure_row(1)));

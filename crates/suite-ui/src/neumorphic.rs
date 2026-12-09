@@ -732,10 +732,12 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 .max(params.dark_offset.1.abs())
                 .max(params.light_offset.0.abs())
                 .max(params.light_offset.1.abs());
-            let inset_u32 = (self.radius + max_off).ceil().max(1.0) as u32;
+            // The tiles are built from the radius rounded to tenths: place them with the same one.
+            let radius_tenths = (self.radius * 10.0).round() as u16;
+            let inset_u32 = (radius_tenths as f32 / 10.0 + max_off).ceil().max(1.0) as u32;
             if w_px >= inset_u32 * 2 + 2 && h_px >= inset_u32 * 2 + 2 {
                 let ns_key = NineSliceKey {
-                    radius_tenths: (self.radius * 10.0).round() as u16,
+                    radius_tenths,
                     kind: self.kind,
                     selected: self.selected,
                 };

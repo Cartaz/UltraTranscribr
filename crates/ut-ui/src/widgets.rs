@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -659,8 +660,9 @@ struct ChunkCacheKey {
     mono: bool,
 }
 
-/// Shaped windows of the current text at the current geometry: (hash, len) -> (cut, height).
-type ShapedWindows = HashMap<(u64, usize), (usize, f32)>;
+/// Shaped windows of the current text at the current geometry:
+/// (hash, len, ends its line) -> (cut, height). A window that ends its line is never cut.
+type ShapedWindows = HashMap<(u64, usize, bool), (usize, f32)>;
 
 /// A piece of one line. `start..end` is drawn; `start..shape_end` is what gets shaped (longer
 /// when the window was cut at its last visual line, which then begins the next chunk).
@@ -715,19 +717,11 @@ impl Default for VirtualTextState {
     }
 }
 
-#[inline]
-fn fast_hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let (words, rest) = bytes.as_chunks::<8>();
-    for word in words {
-        h ^= u64::from_le_bytes(*word);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for &b in rest {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^ (bytes.len() as u64)
+/// Keyed SipHash: collisions would show stale or another line's text.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 /// Lines of `content` as byte ranges, without the newlines.
@@ -790,12 +784,13 @@ fn split_line(
     let mut start = range.start;
     loop {
         let shape_end = window_end(content, start, range.end);
-        let hash = fast_hash_bytes(&content.as_bytes()[start..shape_end]);
+        let hash = hash_bytes(&content.as_bytes()[start..shape_end]);
         let len = shape_end - start;
-        let (end, height, exact) = match known.get(&(hash, len)) {
+        let key = (hash, len, shape_end == range.end);
+        let (end, height, exact) = match known.get(&key) {
             Some(&(cut, height)) => {
                 if let Some(used) = used.as_deref_mut() {
-                    used.insert((hash, len), (cut, height));
+                    used.insert(key, (cut, height));
                 }
                 (start + if cut == 0 { len } else { cut }, height, true)
             }
@@ -839,7 +834,7 @@ impl VirtualTextState {
     fn sync_layout(&mut self, content: &str, width: f32, size: f32, mono: bool) {
         let width_px = width.round().max(60.0) as u32;
         let size_tenths = (size * 10.0).round() as u16;
-        let hash = fast_hash_bytes(content.as_bytes());
+        let hash = hash_bytes(content.as_bytes());
         let same_geometry =
             self.width_px == width_px && self.size_tenths == size_tenths && self.mono == mono;
         if same_geometry && self.content_hash == hash && self.content_len == content.len() {
@@ -994,7 +989,8 @@ impl VirtualTextState {
                 Some(cut) => (cut, (lines - 1) as f32 * line_h),
                 None => (len, para.min_bounds().height.max(line_h)),
             };
-            self.shaped.insert((chunk.hash, len), (cut, height));
+            self.shaped
+                .insert((chunk.hash, len, line_ends), (cut, height));
             let entry = &mut self.chunks[idx];
             entry.exact = true;
             if chunk.start + cut != chunk.end {
@@ -1176,6 +1172,12 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualText<'
             let Some(clip) = clip.intersection(viewport) else {
                 continue;
             };
+            // Shaping is left to `update`, within its frame budget: a chunk it did not reach
+            // yet shows on the next frame.
+            let chunk = st.chunks[idx];
+            if !chunk.exact && !st.cache.contains_key(&st.key(&chunk)) {
+                continue;
+            }
             if let Some(para) = st.get_or_shape(idx, self.content, self.font) {
                 renderer.fill_paragraph(para, Point::new(bounds.x, y), self.color, clip);
             }
@@ -1282,6 +1284,34 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_ended_its_line_is_cut_once_the_line_grows() {
+        // The last window (~600 bytes after the first cut) ends with a space; text without
+        // spaces (it breaks at hyphens) appended later makes the same bytes a mid-line window.
+        let base = "parola ".repeat(230);
+        let mut st = laid_out(&base, 300.0);
+        assert!(st.measure(0.0, 100_000.0, &base, Font::DEFAULT, None).1);
+        let grown = format!("{base}{}", "abc-".repeat(275));
+        st.sync_layout(&grown, 300.0, 13.0, false);
+        let reused = &st.chunks[1];
+        assert_eq!(reused.shape_end, base.len(), "same bytes, now mid-line");
+        assert!(!reused.exact, "its uncut layout does not apply mid-line");
+        assert!(st.measure(0.0, 100_000.0, &grown, Font::DEFAULT, None).1);
+        assert_contiguous(&st, &grown);
+        let whole = RenderParagraph::with_text(adv_text::Text {
+            content: grown.as_str(),
+            bounds: Size::new(300.0, f32::INFINITY),
+            size: Pixels(13.0),
+            line_height: adv_text::LineHeight::default(),
+            font: Font::DEFAULT,
+            align_x: adv_text::Alignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: adv_text::Shaping::Auto,
+            wrapping: adv_text::Wrapping::Word,
+        });
+        assert!((st.total_height - whole.min_bounds().height).abs() < 0.5);
+    }
+
+    #[test]
     fn appended_lines_keep_what_was_shaped() {
         let mut st = laid_out("riga uno\nriga due", 400.0);
         assert_eq!(
@@ -1293,6 +1323,10 @@ mod tests {
         assert!(st.chunks[0].exact && st.chunks[1].exact);
         assert!(!st.chunks[2].exact);
         assert_eq!(st.shaped.len(), 2);
+        assert!(
+            st.shaped.keys().all(|k| k.2),
+            "short lines end where they are shaped"
+        );
         // Another width wraps differently: everything is estimated again.
         st.sync_layout("riga uno\nriga due\nriga tre", 300.0, 13.0, false);
         assert!(st.chunks.iter().all(|c| !c.exact));

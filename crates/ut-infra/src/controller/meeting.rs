@@ -383,7 +383,12 @@ impl AppController {
         index: usize,
         spec: MeetingSourceSpec,
     ) -> Result<Track, String> {
-        let input = self.open_source(&self.settings(), &spec.source, &spec.selected_input)?;
+        let input = self.open_source(
+            &self.settings(),
+            &spec.source,
+            &spec.selected_input,
+            &run.cancel,
+        )?;
         let id = format!("source-{}", index + 1);
         let recorder = Arc::new(MicrophoneRecorder::new(
             format!("{}-{id}", run.id),
