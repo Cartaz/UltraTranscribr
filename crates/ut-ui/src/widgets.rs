@@ -4,7 +4,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -694,6 +693,10 @@ struct VirtualTextState {
     cache: HashMap<ChunkCacheKey, (u64, RenderParagraph)>,
     capacity: usize,
     tick: u64,
+    /// Part of the widget on screen at the last frame, relative to its top.
+    view: Option<(f32, f32)>,
+    /// End of the shaping budget the last layout started, shared with the frame that follows.
+    layout_deadline: Option<Instant>,
 }
 
 impl Default for VirtualTextState {
@@ -713,16 +716,42 @@ impl Default for VirtualTextState {
             cache: HashMap::new(),
             capacity: VIRTUAL_PARAGRAPH_LRU_MIN,
             tick: 0,
+            view: None,
+            layout_deadline: None,
         }
     }
 }
 
-/// SipHash with a fixed key: 64 bits keep an accidental collision (which would show stale
-/// text) out of reach; the text is the user's own, so nobody crafts collisions.
+/// Folded-multiply hash (wyhash family): the whole text is hashed at every layout, and this is
+/// several times faster than SipHash on long texts. 64 well-mixed bits keep an accidental
+/// collision (which would show stale text) out of reach; the text is the user's own, so nobody
+/// crafts collisions.
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
+    const P0: u64 = 0xa076_1d64_78bd_642f;
+    const P1: u64 = 0xe703_7ed1_a0b4_28db;
+    const P2: u64 = 0x8ebc_6af0_9c88_c6e3;
+    fn fold(a: u64, b: u64) -> u64 {
+        let product = u128::from(a) * u128::from(b);
+        (product as u64) ^ ((product >> 64) as u64)
+    }
+    fn halves(block: &[u8; 16]) -> (u64, u64) {
+        let (lo, hi) = block.split_at(8);
+        (
+            u64::from_le_bytes(lo.try_into().expect("8 bytes")),
+            u64::from_le_bytes(hi.try_into().expect("8 bytes")),
+        )
+    }
+    let len = bytes.len() as u64;
+    let mut seed = P0 ^ len;
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    for block in blocks {
+        let (a, b) = halves(block);
+        seed = fold(a ^ P1, b ^ seed);
+    }
+    let mut last = [0u8; 16];
+    last[..tail.len()].copy_from_slice(tail);
+    let (a, b) = halves(&last);
+    fold(fold(a ^ P1, b ^ seed) ^ P2, len ^ P0)
 }
 
 /// Lines of `content` as byte ranges, without the line endings. Breaks where the text
@@ -867,6 +896,24 @@ impl VirtualTextState {
         self.rebuild_chunks(content);
     }
 
+    /// The height of `content` at `width`. New text or a new width is measured where the view
+    /// was, so the frame that follows rarely has to lay the whole window out again.
+    fn lay_out(
+        &mut self,
+        content: &str,
+        (width, size): (f32, f32),
+        font: Font,
+        budget: Duration,
+    ) -> f32 {
+        self.sync_layout(content, width, size, font == FONT_MONO);
+        if let Some((top, bottom)) = self.view {
+            let deadline = Instant::now() + budget;
+            self.layout_deadline = Some(deadline);
+            self.measure(top, bottom, content, font, Some(deadline));
+        }
+        self.total_height
+    }
+
     fn chars_per_line(&self) -> usize {
         let char_factor = if self.mono { 0.60 } else { 0.50 };
         (self.width / (self.size * char_factor)).floor().max(1.0) as usize
@@ -983,7 +1030,7 @@ impl VirtualTextState {
             let line_ends = content
                 .as_bytes()
                 .get(chunk.shape_end)
-                .is_none_or(|b| *b == b'\n');
+                .is_none_or(|b| matches!(b, b'\n' | b'\r'));
             let Some(para) = self.get_or_shape(idx, content, font) else {
                 // Stale range (hash collision): keep the estimate.
                 self.chunks[idx].exact = true;
@@ -1098,13 +1145,13 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualText<'
         limits: &layout::Limits,
     ) -> layout::Node {
         let max_w = limits.max().width.max(60.0);
-        let mono = self.font == FONT_MONO;
         let state_cell = tree.state.downcast_ref::<RefCell<VirtualTextState>>();
-        let total_h = {
-            let mut st = state_cell.borrow_mut();
-            st.sync_layout(self.content, max_w, self.size, mono);
-            st.total_height
-        };
+        let total_h = state_cell.borrow_mut().lay_out(
+            self.content,
+            (max_w, self.size),
+            self.font,
+            VIRTUAL_MEASURE_BUDGET,
+        );
         layout::Node::new(limits.resolve(Length::Fill, Length::Shrink, Size::new(max_w, total_h)))
     }
 
@@ -1135,14 +1182,15 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualText<'
         }
         let state_cell = tree.state.downcast_ref::<RefCell<VirtualTextState>>();
         let mut st = state_cell.borrow_mut();
-        let deadline = Instant::now() + VIRTUAL_MEASURE_BUDGET;
-        let (moved, done) = st.measure(
-            top.max(0.0),
-            bottom,
-            self.content,
-            self.font,
-            Some(deadline),
-        );
+        let top = top.max(0.0);
+        st.view = Some((top, bottom));
+        let now = Instant::now();
+        let deadline = match st.layout_deadline.take() {
+            // A layout of this same frame already spent part of the budget.
+            Some(end) if end + VIRTUAL_MEASURE_BUDGET > now => end.max(now),
+            _ => now + VIRTUAL_MEASURE_BUDGET,
+        };
+        let (moved, done) = st.measure(top, bottom, self.content, self.font, Some(deadline));
         if moved {
             shell.invalidate_layout();
         }
@@ -1235,11 +1283,42 @@ mod tests {
     }
 
     #[test]
+    fn every_one_byte_edit_changes_the_hash() {
+        let text = "Una riga di trascrizione, abbastanza lunga da coprire più blocchi.".repeat(3);
+        let base = hash_bytes(text.as_bytes());
+        let mut seen = std::collections::HashSet::from([base]);
+        for at in 0..text.len() {
+            let mut edited = text.clone().into_bytes();
+            edited[at] ^= 1;
+            assert!(
+                seen.insert(hash_bytes(&edited)),
+                "collision editing byte {at}"
+            );
+        }
+        for len in 0..text.len() {
+            assert!(
+                seen.insert(hash_bytes(&text.as_bytes()[..len])),
+                "prefix {len}"
+            );
+        }
+        assert_ne!(hash_bytes(b"a"), hash_bytes(b"a\0"));
+    }
+
+    #[test]
     fn lines_break_on_every_line_ending() {
         let text = "uno\r\ndue\rtre\nquattro\n\rcinque\n";
         let lines: Vec<&str> = line_ranges(text).map(|r| &text[r]).collect();
         assert_eq!(lines, ["uno", "due", "tre", "quattro", "cinque", ""]);
         assert_eq!(line_ranges("").count(), 1);
+    }
+
+    #[test]
+    fn a_line_ending_in_crlf_is_not_cut() {
+        let text = format!("{}\r\nseconda riga", "parola ".repeat(100));
+        let mut st = laid_out(&text, 480.0);
+        st.measure(0.0, 10_000.0, &text, Font::DEFAULT, None);
+        assert_eq!(st.chunks.iter().filter(|c| c.line == 0).count(), 1);
+        assert_contiguous(&st, &text);
     }
 
     #[test]
@@ -1284,6 +1363,34 @@ mod tests {
             wrapping: adv_text::Wrapping::Word,
         });
         assert!((st.total_height - whole.min_bounds().height).abs() < 0.5);
+    }
+
+    #[test]
+    fn new_text_is_measured_by_the_layout_where_the_view_was() {
+        let first = "Prima versione del testo generato dal profilo. ".repeat(80);
+        let lay_out = |st: &mut VirtualTextState, text: &str, width: f32| {
+            st.lay_out(text, (width, 13.0), Font::DEFAULT, Duration::from_secs(60))
+        };
+        let mut st = VirtualTextState::default();
+        lay_out(&mut st, &first, 480.0);
+        st.view = Some((0.0, 300.0));
+        let second = "Seconda versione, riscritta dal post-processing. ".repeat(90);
+        let height = lay_out(&mut st, &second, 480.0);
+        let visible = st.chunks_between(0.0, 300.0);
+        assert!(st.chunks[visible].iter().all(|c| c.exact));
+        assert_eq!(
+            st.measure(0.0, 300.0, &second, Font::DEFAULT, None),
+            (false, true),
+            "the frame after the layout has nothing left to move"
+        );
+        assert_eq!(st.total_height, height);
+        let narrower = lay_out(&mut st, &second, 360.0);
+        assert!(narrower > height);
+        let visible = st.chunks_between(0.0, 300.0);
+        assert!(
+            st.chunks[visible].iter().all(|c| c.exact),
+            "a new width too"
+        );
     }
 
     #[test]
