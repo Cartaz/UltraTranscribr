@@ -358,7 +358,17 @@ impl AppController {
         }
         for (index, spec) in sources.into_iter().enumerate() {
             match self.open_track(&run, index, spec) {
-                Ok(track) => tracks.push(track),
+                Ok(Some(track)) => tracks.push(track),
+                Ok(None) => {
+                    // Cancelled while opening: the tracks already open are closed by the
+                    // cancellation like any recording; with none, nobody else concludes it.
+                    if tracks.is_empty() {
+                        drop(tracks);
+                        self.conclude_meeting(&run, self.interruption_status(), "");
+                        return Ok(id);
+                    }
+                    break;
+                }
                 Err(e) => {
                     for track in tracks.iter_mut() {
                         stop_track(track);
@@ -382,13 +392,16 @@ impl AppController {
         run: &Arc<MeetingRun>,
         index: usize,
         spec: MeetingSourceSpec,
-    ) -> Result<Track, String> {
-        let input = self.open_source(
+    ) -> Result<Option<Track>, String> {
+        let Some(input) = self.open_source(
             &self.settings(),
             &spec.source,
             &spec.selected_input,
             &run.cancel,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         let id = format!("source-{}", index + 1);
         let recorder = Arc::new(MicrophoneRecorder::new(
             format!("{}-{id}", run.id),
@@ -414,7 +427,7 @@ impl AppController {
             },
             move |error| fatal_ctrl.abort_meeting_capture(&fatal_run, error),
         )?;
-        Ok(Track {
+        Ok(Some(Track {
             id,
             spec,
             label: input.label,
@@ -422,7 +435,7 @@ impl AppController {
             capture: Some(capture),
             route: input.route,
             first_sample,
-        })
+        }))
     }
 
     /// A lost source ends the meeting as an error, keeping the audio recorded so far.

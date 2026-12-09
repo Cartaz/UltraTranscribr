@@ -394,13 +394,38 @@ pub fn parse_speakers(raw: &str) -> Result<u32, String> {
 #[derive(Debug, Default)]
 pub struct MeetingLoad {
     seq: u64,
-    pending: Option<(String, u64)>,
+    pending: Option<PendingLoad>,
+}
+
+#[derive(Debug)]
+struct PendingLoad {
+    id: String,
+    generation: u64,
+    refresh: bool,
+}
+
+/// What a finished read needs to know about the screen it started from.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoadStart {
+    pub generation: u64,
+    /// The meeting changed on disk (it finished processing): the copy on screen is stale.
+    pub refresh: bool,
 }
 
 impl MeetingLoad {
-    pub fn start(&mut self, id: &str, generation: u64) -> u64 {
+    pub fn start(&mut self, id: &str, generation: u64, refresh: bool) -> u64 {
+        // A newer read of the same meeting keeps the reason of the one it replaces.
+        let refresh = refresh
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.id == id && p.refresh);
         self.seq = self.seq.wrapping_add(1);
-        self.pending = Some((id.to_string(), generation));
+        self.pending = Some(PendingLoad {
+            id: id.to_string(),
+            generation,
+            refresh,
+        });
         self.seq
     }
 
@@ -409,16 +434,26 @@ impl MeetingLoad {
         self.pending = None;
     }
 
-    pub fn pending_id(&self) -> Option<&str> {
-        self.pending.as_ref().map(|(id, _)| id.as_str())
+    /// Voids the read of `id` only; a read of another meeting is a choice still to honour.
+    pub fn cancel_for(&mut self, id: &str) {
+        if self.pending_id() == Some(id) {
+            self.cancel();
+        }
     }
 
-    /// The review generation the load started from, unless the load was voided.
-    pub fn finish(&mut self, seq: u64) -> Option<u64> {
+    pub fn pending_id(&self) -> Option<&str> {
+        self.pending.as_ref().map(|p| p.id.as_str())
+    }
+
+    /// How the load started, unless the load was voided.
+    pub fn finish(&mut self, seq: u64) -> Option<LoadStart> {
         if seq != self.seq {
             return None;
         }
-        self.pending.take().map(|(_, generation)| generation)
+        self.pending.take().map(|p| LoadStart {
+            generation: p.generation,
+            refresh: p.refresh,
+        })
     }
 }
 
@@ -710,15 +745,41 @@ mod tests {
     #[test]
     fn a_newer_choice_voids_a_meeting_still_being_read() {
         let mut load = MeetingLoad::default();
-        let first = load.start("a", 7);
-        let second = load.start("b", 7);
+        let first = load.start("a", 7, false);
+        let second = load.start("b", 7, false);
         assert_eq!(load.pending_id(), Some("b"));
         assert_eq!(load.finish(first), None, "the older read is dropped");
-        assert_eq!(load.finish(second), Some(7));
+        assert_eq!(
+            load.finish(second),
+            Some(LoadStart {
+                generation: 7,
+                refresh: false
+            })
+        );
         assert_eq!(load.pending_id(), None);
-        let third = load.start("c", 8);
+        let third = load.start("c", 8, false);
         load.cancel();
         assert_eq!(load.finish(third), None);
+    }
+
+    #[test]
+    fn a_read_of_another_meeting_survives_a_reload_and_keeps_its_reason() {
+        let mut load = MeetingLoad::default();
+        let chosen = load.start("b", 1, false);
+        load.cancel_for("a");
+        assert_eq!(load.pending_id(), Some("b"), "the choice of b still stands");
+        load.cancel_for("b");
+        assert_eq!(load.finish(chosen), None);
+        load.start("a", 2, true);
+        let again = load.start("a", 3, false);
+        assert_eq!(
+            load.finish(again),
+            Some(LoadStart {
+                generation: 3,
+                refresh: true
+            }),
+            "re-reading a finished meeting must still replace the stale screen"
+        );
     }
 
     #[test]

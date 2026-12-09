@@ -485,10 +485,10 @@ impl ReviewState {
             if index < self.measured.len() && !self.measured[index] {
                 let exact = self.measure_row(index);
                 self.measured[index] = true;
-                if (row_height(exact) - row_height(self.heights[index])).abs() > 0.5 {
-                    self.heights[index] = exact;
-                    any_changed = true;
-                }
+                // The editor height is used on its own: keep it exact even when the row's
+                // total (all the layout depends on) did not move.
+                let before = std::mem::replace(&mut self.heights[index], exact);
+                any_changed |= (row_height(exact) - row_height(before)).abs() > 0.5;
             }
         }
         if any_changed {

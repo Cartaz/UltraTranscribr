@@ -109,6 +109,15 @@ impl StartupGate {
     }
 }
 
+/// Opens a [`StartupGate`] when dropped, including during a panic unwind.
+struct GateOpener<'a>(&'a StartupGate);
+
+impl Drop for GateOpener<'_> {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 /// Bounds how long a new stream route waits for the startup cleanup.
 const STALE_ROUTES_WAIT: Duration = Duration::from_secs(5);
 
@@ -193,8 +202,10 @@ impl AppController {
         let spawned = std::thread::Builder::new()
             .name("ut-audio-cleanup".to_string())
             .spawn(move || {
+                // Opens the gate even if the cleanup panics, or every route would time out.
+                let gate = GateOpener(&controller.stale_routes);
                 let cleaned = cleanup_stale_routes(&controller.paths.audio_routes_path);
-                controller.stale_routes.open();
+                drop(gate);
                 if cleaned > 0 {
                     controller
                         .log_buffer
@@ -368,15 +379,18 @@ impl AppController {
     }
 
     /// Opens a capture input; an isolated application route waits for the startup cleanup,
-    /// which would otherwise unload its sink.
+    /// which would otherwise unload its sink. `None` when `cancel` fired while waiting.
     fn open_source(
         &self,
         settings: &Settings,
         source: &str,
         selected: &str,
         cancel: &CancellationToken,
-    ) -> Result<live::ResolvedInput, String> {
+    ) -> Result<Option<live::ResolvedInput>, String> {
         if source == "application" && !self.stale_routes.wait(STALE_ROUTES_WAIT, cancel) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
             // The cleanup still running would unload the new sink.
             return Err(
                 "Pulizia dei sink virtuali ancora in corso: riprova tra qualche secondo"
@@ -390,6 +404,7 @@ impl AppController {
             source,
             selected,
         )
+        .map(Some)
     }
 
     pub fn run_diagnostics(&self) -> String {
@@ -548,6 +563,18 @@ mod startup_gate_tests {
         assert!(gate.wait(Duration::from_secs(5), &never));
         cleanup.join().unwrap();
         assert!(gate.wait(Duration::ZERO, &never));
+    }
+
+    #[test]
+    fn a_cleanup_that_panics_still_opens_the_gate() {
+        let gate = Arc::new(StartupGate::default());
+        let held = Arc::clone(&gate);
+        let cleanup = std::thread::spawn(move || {
+            let _open = GateOpener(&held);
+            panic!("cleanup failed");
+        });
+        assert!(cleanup.join().is_err());
+        assert!(gate.wait(Duration::ZERO, &CancellationToken::new()));
     }
 
     #[test]

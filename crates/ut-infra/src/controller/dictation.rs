@@ -285,7 +285,11 @@ impl AppController {
         self: &Arc<Self>,
         session: &Arc<DictationSession>,
     ) -> Result<bool, String> {
-        let input = self.open_source(&session.settings, "microphone", "", &session.stopping)?;
+        let Some(input) =
+            self.open_source(&session.settings, "microphone", "", &session.stopping)?
+        else {
+            return Ok(false);
+        };
         let mut capture = locked(&session.capture);
         if session.stopping.is_cancelled() {
             return Ok(false);

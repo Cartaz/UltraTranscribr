@@ -717,20 +717,32 @@ impl Default for VirtualTextState {
     }
 }
 
-/// Keyed SipHash: collisions would show stale or another line's text.
+/// SipHash with a fixed key: 64 bits keep an accidental collision (which would show stale
+/// text) out of reach; the text is the user's own, so nobody crafts collisions.
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
 }
 
-/// Lines of `content` as byte ranges, without the newlines.
+/// Lines of `content` as byte ranges, without the line endings. Breaks where the text
+/// renderer does: `\n`, `\r\n`, `\r` and `\n\r`; text ending with a break has a last empty line.
 fn line_ranges(content: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut start = 0;
-    content.split('\n').map(move |line| {
-        let range = start..start + line.len();
-        start = range.end + 1;
-        range
+    let bytes = content.as_bytes();
+    let mut start = Some(0);
+    std::iter::from_fn(move || {
+        let from = start?;
+        let Some(at) = bytes[from..]
+            .iter()
+            .position(|b| matches!(b, b'\n' | b'\r'))
+        else {
+            start = None;
+            return Some(from..bytes.len());
+        };
+        let end = from + at;
+        let pair = matches!(bytes.get(end..end + 2), Some(b"\r\n" | b"\n\r"));
+        start = Some(end + if pair { 2 } else { 1 });
+        Some(from..end)
     })
 }
 
@@ -1220,6 +1232,14 @@ mod tests {
                 expected = range.start;
             }
         }
+    }
+
+    #[test]
+    fn lines_break_on_every_line_ending() {
+        let text = "uno\r\ndue\rtre\nquattro\n\rcinque\n";
+        let lines: Vec<&str> = line_ranges(text).map(|r| &text[r]).collect();
+        assert_eq!(lines, ["uno", "due", "tre", "quattro", "cinque", ""]);
+        assert_eq!(line_ranges("").count(), 1);
     }
 
     #[test]

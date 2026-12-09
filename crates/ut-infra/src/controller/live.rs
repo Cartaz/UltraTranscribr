@@ -434,7 +434,11 @@ impl AppController {
         source: &str,
         selected: &str,
     ) -> Result<bool, String> {
-        let input = self.open_source(&session.settings, source, selected, &session.stopping)?;
+        let Some(input) =
+            self.open_source(&session.settings, source, selected, &session.stopping)?
+        else {
+            return Ok(false);
+        };
         session.set(|s| s.source_path = input.label.clone());
         let recorder = if locked(&session.snapshot).record_audio {
             let recorder = Arc::new(MicrophoneRecorder::new(
