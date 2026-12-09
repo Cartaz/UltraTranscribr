@@ -396,7 +396,19 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             if seq != state.meeting_load_seq {
                 return Task::none();
             }
-            apply_loaded_meeting(state, &id, loaded, doubtful)
+            if state.review.is_settled() {
+                return apply_loaded_meeting(state, &id, loaded, doubtful);
+            }
+            // Something was typed while the meeting was read: it must not be discarded.
+            let ctrl = Arc::clone(&state.controller);
+            if state.review.id() == Some(id.as_str()) {
+                reload_unsettled(state, &id)
+            } else {
+                state
+                    .review
+                    .request_open(&id, &ctrl)
+                    .unwrap_or_else(|| apply_loaded_meeting(state, &id, loaded, doubtful))
+            }
         }
         Message::Review(message) => review(state, message),
         Message::Player(target, message) => {
@@ -724,15 +736,7 @@ fn tick(state: &mut AppState) -> Task<Message> {
             tasks.push(open_meeting(state, &id));
         } else if completed && free && !settled {
             // The segments on screen no longer exist.
-            match state.review.store_before_reload(&ctrl) {
-                Ok(lost) => {
-                    tasks.push(open_meeting(state, &id));
-                    if let Some(e) = lost {
-                        state.notify(format!("Una modifica non è stata applicata: {e}"));
-                    }
-                }
-                Err(e) => state.notify(e),
-            }
+            tasks.push(reload_unsettled(state, &id));
         }
     }
     if state.player_owns(PlayerTarget::Meeting) && ctrl.player.is_playing() {
@@ -923,8 +927,28 @@ pub fn open_meeting(state: &mut AppState, id: &str) -> Task<Message> {
     )
 }
 
-#[cfg(feature = "capture")]
+/// Replaces the open meeting while edits are unsaved: they become drafts first, then the
+/// meeting is read in the same step so the drafts it restores are the ones just stored.
+fn reload_unsettled(state: &mut AppState, id: &str) -> Task<Message> {
+    let ctrl = Arc::clone(&state.controller);
+    match state.review.store_before_reload(&ctrl) {
+        Ok(lost) => {
+            let task = open_meeting_sync(state, id);
+            if let Some(e) = lost {
+                state.notify(format!("Una modifica non è stata applicata: {e}"));
+            }
+            task
+        }
+        Err(e) => {
+            state.notify(e);
+            Task::none()
+        }
+    }
+}
+
 pub fn open_meeting_sync(state: &mut AppState, id: &str) -> Task<Message> {
+    // A load still running would replace this one.
+    state.meeting_load_seq = state.meeting_load_seq.wrapping_add(1);
     let ctrl = Arc::clone(&state.controller);
     let loaded = ctrl.get_meeting(id).map(Arc::new);
     let doubtful = ctrl

@@ -412,7 +412,15 @@ impl ReviewState {
                 && self.heights.len() == count
                 && self.measured.len() == count
         });
-        if !same_shape {
+        let same_times = same_shape
+            && prev.is_some_and(|old| {
+                old.metadata
+                    .review_segments
+                    .iter()
+                    .zip(self.segments())
+                    .all(|(a, b)| a.start == b.start && a.end == b.end)
+            });
+        if !same_times {
             self.timeline =
                 ReviewTimeline::from_intervals(self.segments().iter().map(|s| (s.start, s.end)));
         }
@@ -425,8 +433,11 @@ impl ReviewState {
             let mut changed_indices = Vec::new();
             let old_segs = &old.metadata.review_segments;
             let new_segs = self.segments();
+            let new_keys = self.loaded.as_ref().map(|m| &m.review_keys);
             for i in 0..count {
+                // A changed key drops the draft that was measured in place of the text.
                 if old_segs[i].text != new_segs[i].text
+                    || old.review_keys.get(i) != new_keys.and_then(|k| k.get(i))
                     || segment_note_differs(&old_segs[i], &new_segs[i])
                 {
                     changed_indices.push(i);
@@ -1477,6 +1488,52 @@ mod tests {
         let _ = f.review.set_position(0.5);
         assert_eq!(f.review.active, vec![0]);
         assert_eq!(f.review.selected, 150);
+    }
+
+    #[test]
+    fn a_reload_with_new_times_moves_the_playback_highlight() {
+        let mut f = fixture(3);
+        let segments = (0..3)
+            .map(|i| {
+                let mut row = segment(i, &format!("Intervento {i}"));
+                row.start += 100.0;
+                row.end += 100.0;
+                row
+            })
+            .collect();
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
+        let _ = f.review.set_position(100.5);
+        assert_eq!(f.review.active, vec![0]);
+    }
+
+    #[test]
+    fn a_dropped_draft_gives_its_row_back_the_stored_height() {
+        let mut f = fixture(3);
+        f.type_into(1, &"parola lunga ".repeat(40));
+        let draft_height = f.review.row_height(1);
+        // Same text, another segment: the draft no longer belongs to the row.
+        let segments = (0..3)
+            .map(|i| {
+                let mut row = segment(i, &format!("Intervento {i}"));
+                if i == 1 {
+                    row.source_word_start = Some(7);
+                }
+                row
+            })
+            .collect();
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
+        f.review.prepare_rows();
+        assert_eq!(f.review.text_of(1), "Intervento 1");
+        assert!(f.review.row_height(1) < draft_height);
+        assert_eq!(f.review.row_height(1), row_height(f.review.measure_row(1)));
     }
 
     #[test]
