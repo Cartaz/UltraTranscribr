@@ -4,7 +4,7 @@ pub struct AppMeta;
 
 impl AppMeta {
     pub const NAME: &'static str = "UltraTranscribr";
-    pub const VERSION: &'static str = "5.5.0";
+    pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     pub const ID: &'static str = "com.ultratranscribr.app";
     pub const XDG_DIR_NAME: &'static str = "ultratranscribr";
     pub const SETTINGS_FILENAME: &'static str = "settings.json";
