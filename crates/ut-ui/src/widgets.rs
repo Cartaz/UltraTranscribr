@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
@@ -644,6 +645,8 @@ type RenderParagraph = <iced::Renderer as adv_text::Renderer>::Paragraph;
 /// Longest text shaped at once. A longer line is shaped window by window, each window cut where
 /// its last visual line starts, so the text wraps exactly as one paragraph would.
 const VIRTUAL_WINDOW_MAX_BYTES: usize = 1024;
+/// Shaping time a frame may spend on chunks that turned visible.
+const VIRTUAL_MEASURE_BUDGET: Duration = Duration::from_millis(4);
 /// Shaped paragraphs kept; raised to twice the visible chunks so a tall viewport never thrashes.
 const VIRTUAL_PARAGRAPH_LRU_MIN: usize = 96;
 
@@ -655,6 +658,9 @@ struct ChunkCacheKey {
     size_tenths: u16,
     mono: bool,
 }
+
+/// Shaped windows of the current text at the current geometry: (hash, len) -> (cut, height).
+type ShapedWindows = HashMap<(u64, usize), (usize, f32)>;
 
 /// A piece of one line. `start..end` is drawn; `start..shape_end` is what gets shaped (longer
 /// when the window was cut at its last visual line, which then begins the next chunk).
@@ -680,8 +686,7 @@ struct VirtualTextState {
     size_tenths: u16,
     mono: bool,
     chunks: Vec<Chunk>,
-    /// Shaped windows of the current text at the current geometry: (hash, len) -> (cut, height).
-    shaped: HashMap<(u64, usize), (usize, f32)>,
+    shaped: ShapedWindows,
     offsets: Vec<f32>,
     total_height: f32,
     cache: HashMap<ChunkCacheKey, (u64, RenderParagraph)>,
@@ -771,6 +776,51 @@ fn estimate_chunk_height(slice: &str, line_h: f32, chars_per_line: usize) -> f32
     chars.div_ceil(chars_per_line).max(1) as f32 * line_h
 }
 
+/// Splits one line into windows, taking the cut and height of windows already shaped from
+/// `known` (and recording them in `used`).
+fn split_line(
+    content: &str,
+    line: usize,
+    range: Range<usize>,
+    (line_h, chars_per_line): (f32, usize),
+    known: &ShapedWindows,
+    mut used: Option<&mut ShapedWindows>,
+    out: &mut Vec<Chunk>,
+) {
+    let mut start = range.start;
+    loop {
+        let shape_end = window_end(content, start, range.end);
+        let hash = fast_hash_bytes(&content.as_bytes()[start..shape_end]);
+        let len = shape_end - start;
+        let (end, height, exact) = match known.get(&(hash, len)) {
+            Some(&(cut, height)) => {
+                if let Some(used) = used.as_deref_mut() {
+                    used.insert((hash, len), (cut, height));
+                }
+                (start + if cut == 0 { len } else { cut }, height, true)
+            }
+            None => (
+                shape_end,
+                estimate_chunk_height(&content[start..shape_end], line_h, chars_per_line),
+                false,
+            ),
+        };
+        out.push(Chunk {
+            start,
+            end,
+            shape_end,
+            line,
+            hash,
+            height,
+            exact,
+        });
+        start = end;
+        if start >= range.end {
+            break;
+        }
+    }
+}
+
 impl VirtualTextState {
     fn line_height(&self) -> f32 {
         self.size * 1.3
@@ -810,45 +860,49 @@ impl VirtualTextState {
         self.rebuild_chunks(content);
     }
 
+    fn chars_per_line(&self) -> usize {
+        let char_factor = if self.mono { 0.60 } else { 0.50 };
+        (self.width / (self.size * char_factor)).floor().max(1.0) as usize
+    }
+
     /// Splits the text again, reusing what was shaped (unchanged lines of an appended log).
     fn rebuild_chunks(&mut self, content: &str) {
-        let line_h = self.line_height();
-        let char_factor = if self.mono { 0.60 } else { 0.50 };
-        let chars_per_line = (self.width / (self.size * char_factor)).floor().max(1.0) as usize;
         let known = std::mem::take(&mut self.shaped);
+        let (line_h, chars_per_line) = (self.line_height(), self.chars_per_line());
         self.chunks.clear();
         for (line, range) in line_ranges(content).enumerate() {
-            let mut start = range.start;
-            loop {
-                let shape_end = window_end(content, start, range.end);
-                let hash = fast_hash_bytes(&content.as_bytes()[start..shape_end]);
-                let len = shape_end - start;
-                let (end, height, exact) = match known.get(&(hash, len)) {
-                    Some(&(cut, height)) => {
-                        self.shaped.insert((hash, len), (cut, height));
-                        (start + if cut == 0 { len } else { cut }, height, true)
-                    }
-                    None => (
-                        shape_end,
-                        estimate_chunk_height(&content[start..shape_end], line_h, chars_per_line),
-                        false,
-                    ),
-                };
-                self.chunks.push(Chunk {
-                    start,
-                    end,
-                    shape_end,
-                    line,
-                    hash,
-                    height,
-                    exact,
-                });
-                start = end;
-                if start >= range.end {
-                    break;
-                }
-            }
+            split_line(
+                content,
+                line,
+                range,
+                (line_h, chars_per_line),
+                &known,
+                Some(&mut self.shaped),
+                &mut self.chunks,
+            );
         }
+        self.recompute_offsets();
+    }
+
+    /// Chunk `idx` was cut short: the rest of its line is split again from the cut.
+    fn resplit_after(&mut self, idx: usize, content: &str) {
+        let line = self.chunks[idx].line;
+        let mut tail_end = idx + 1;
+        while tail_end < self.chunks.len() && self.chunks[tail_end].line == line {
+            tail_end += 1;
+        }
+        let line_end = self.chunks[tail_end - 1].shape_end;
+        let mut tail = Vec::new();
+        split_line(
+            content,
+            line,
+            self.chunks[idx].end..line_end,
+            (self.line_height(), self.chars_per_line()),
+            &self.shaped,
+            None,
+            &mut tail,
+        );
+        self.chunks.splice(idx + 1..tail_end, tail);
         self.recompute_offsets();
     }
 
@@ -894,9 +948,17 @@ impl VirtualTextState {
         (first..=target).find(|&i| !self.chunks[i].exact)
     }
 
-    /// Shapes the chunks visible in `top..bottom` and stores their exact layout. Returns
-    /// whether the layout moved.
-    fn measure(&mut self, top: f32, bottom: f32, content: &str, font: Font) -> bool {
+    /// Shapes the chunks visible in `top..bottom` and stores their exact layout, stopping at
+    /// `deadline` (the rest waits for the next frame). Returns whether the layout moved and
+    /// whether everything visible is exact.
+    fn measure(
+        &mut self,
+        top: f32,
+        bottom: f32,
+        content: &str,
+        font: Font,
+        deadline: Option<Instant>,
+    ) -> (bool, bool) {
         let line_h = self.line_height();
         let mut moved = false;
         // Bounded: each step makes one chunk exact.
@@ -904,8 +966,11 @@ impl VirtualTextState {
             let range = self.chunks_between(top, bottom);
             self.capacity = VIRTUAL_PARAGRAPH_LRU_MIN.max(range.len() * 2);
             let Some(idx) = self.next_to_shape(range) else {
-                break;
+                return (moved, true);
             };
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return (moved, false);
+            }
             let chunk = self.chunks[idx];
             let len = chunk.shape_end - chunk.start;
             let line_ends = content
@@ -930,21 +995,21 @@ impl VirtualTextState {
                 None => (len, para.min_bounds().height.max(line_h)),
             };
             self.shaped.insert((chunk.hash, len), (cut, height));
-            if chunk.start + cut != chunk.end {
-                // The line continues from the cut: its later chunks are split again.
-                self.rebuild_chunks(content);
-                moved = true;
-                continue;
-            }
             let entry = &mut self.chunks[idx];
             entry.exact = true;
-            if (height - entry.height).abs() > 0.5 {
+            if chunk.start + cut != chunk.end {
+                // The line continues from the cut: its later chunks are split again.
+                entry.end = chunk.start + cut;
+                entry.height = height;
+                self.resplit_after(idx, content);
+                moved = true;
+            } else if (height - entry.height).abs() > 0.5 {
                 entry.height = height;
                 moved = true;
                 self.recompute_offsets();
             }
         }
-        moved
+        (moved, false)
     }
 
     fn get_or_shape(&mut self, idx: usize, content: &str, font: Font) -> Option<&RenderParagraph> {
@@ -1062,8 +1127,20 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualText<'
         }
         let state_cell = tree.state.downcast_ref::<RefCell<VirtualTextState>>();
         let mut st = state_cell.borrow_mut();
-        if st.measure(top.max(0.0), bottom, self.content, self.font) {
+        let deadline = Instant::now() + VIRTUAL_MEASURE_BUDGET;
+        let (moved, done) = st.measure(
+            top.max(0.0),
+            bottom,
+            self.content,
+            self.font,
+            Some(deadline),
+        );
+        if moved {
             shell.invalidate_layout();
+        }
+        if moved || !done {
+            // What moved into view, or did not fit in this frame, is measured on the next one.
+            shell.request_redraw();
         }
     }
 
@@ -1167,7 +1244,10 @@ mod tests {
         let mut st = laid_out(&line, width);
         assert!(st.chunks.len() > 3);
         let total = st.total_height + 1.0;
-        assert!(st.measure(0.0, total * 4.0, &line, Font::DEFAULT));
+        assert_eq!(
+            st.measure(0.0, total * 4.0, &line, Font::DEFAULT, None),
+            (true, true)
+        );
         assert!(st.chunks.iter().all(|c| c.exact));
         assert_contiguous(&st, &line);
         let whole = RenderParagraph::with_text(adv_text::Text {
@@ -1185,9 +1265,29 @@ mod tests {
     }
 
     #[test]
+    fn shaping_that_does_not_fit_in_a_frame_continues_on_the_next() {
+        let line = "Il sistema sincronizza gli interventi dei diversi interlocutori. ".repeat(60);
+        let mut st = laid_out(&line, 480.0);
+        let past = Instant::now();
+        assert_eq!(
+            st.measure(0.0, 10_000.0, &line, Font::DEFAULT, Some(past)),
+            (false, false)
+        );
+        assert!(st.chunks.iter().all(|c| !c.exact));
+        assert_eq!(
+            st.measure(0.0, 10_000.0, &line, Font::DEFAULT, None),
+            (true, true)
+        );
+        assert_contiguous(&st, &line);
+    }
+
+    #[test]
     fn appended_lines_keep_what_was_shaped() {
         let mut st = laid_out("riga uno\nriga due", 400.0);
-        assert!(!st.measure(0.0, 100.0, "riga uno\nriga due", Font::DEFAULT));
+        assert_eq!(
+            st.measure(0.0, 100.0, "riga uno\nriga due", Font::DEFAULT, None),
+            (false, true)
+        );
         assert!(st.chunks.iter().all(|c| c.exact));
         st.sync_layout("riga uno\nriga due\nriga tre", 400.0, 13.0, false);
         assert!(st.chunks[0].exact && st.chunks[1].exact);

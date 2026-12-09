@@ -136,6 +136,8 @@ pub struct ReviewState {
     pane_width: f32,
     heights: Vec<RowHeight>,
     measured: Vec<bool>,
+    /// Bumped whenever the meeting on screen is replaced.
+    generation: u64,
     offsets: Vec<f32>,
     list_offset: f32,
     index_offset: f32,
@@ -173,6 +175,7 @@ impl Default for ReviewState {
             pane_width: 500.0,
             heights: Vec::new(),
             measured: Vec::new(),
+            generation: 0,
             offsets: vec![0.0],
             list_offset: 0.0,
             index_offset: 0.0,
@@ -199,6 +202,10 @@ impl ReviewState {
             .as_ref()
             .map(|m| m.metadata.review_segments.as_slice())
             .unwrap_or_default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn text_of(&self, index: usize) -> &str {
@@ -321,6 +328,7 @@ impl ReviewState {
             };
         }
         self.loaded = loaded;
+        self.generation += 1;
         self.rebuild(None);
         notice
     }
@@ -338,6 +346,7 @@ impl ReviewState {
                 .retain(|&index, _| old.review_keys.get(index) == loaded.review_keys.get(index));
         }
         self.loaded = Some(loaded);
+        self.generation += 1;
         self.rebuild(prev.as_deref());
     }
 
@@ -643,6 +652,16 @@ impl ReviewState {
                 self.index_offset,
             )
         } else {
+            // Rows above the target still hold estimates: measure the ones that will show, so
+            // the target is placed where it will really be drawn.
+            for _ in 0..3 {
+                let top = self.offsets.get(index).copied().unwrap_or(0.0);
+                let target = contain(top, self.row_height(index), self.list_offset);
+                let rows = window(&self.offsets, target, LIST_HEIGHT);
+                if !self.measure_range(rows.start.min(index)..rows.end.max(index + 1)) {
+                    break;
+                }
+            }
             (
                 self.list_id.clone(),
                 self.offsets.get(index).copied().unwrap_or(0.0),

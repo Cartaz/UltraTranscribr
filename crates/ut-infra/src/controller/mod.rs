@@ -368,7 +368,11 @@ impl AppController {
         selected: &str,
     ) -> Result<live::ResolvedInput, String> {
         if source == "application" && !self.stale_routes.wait(STALE_ROUTES_WAIT) {
-            tracing::warn!("Pulizia dei sink virtuali ancora in corso: apro comunque la sorgente");
+            // The cleanup still running would unload the new sink.
+            return Err(
+                "Pulizia dei sink virtuali ancora in corso: riprova tra qualche secondo"
+                    .to_string(),
+            );
         }
         live::open_input(
             &self.query_audio_inventory(),

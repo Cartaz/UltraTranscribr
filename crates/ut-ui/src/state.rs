@@ -249,7 +249,12 @@ pub enum Message {
     BatchCancel,
     BatchClear,
     MeetingSelect(String),
-    MeetingLoaded(u64, String, Option<Arc<LoadedMeeting>>, bool),
+    /// Load sequence, meeting id, and the meeting read off the UI thread with its doubtful flag.
+    MeetingLoaded(
+        u64,
+        String,
+        Result<(Option<Arc<LoadedMeeting>>, bool), String>,
+    ),
     Review(ReviewMsg),
     Player(PlayerTarget, PlayerMsg),
 
@@ -384,6 +389,39 @@ pub fn parse_speakers(raw: &str) -> Result<u32, String> {
     parse_number::<u32>(raw, "Interlocutori").and_then(ut_infra::controller::validate_speakers)
 }
 
+/// The meeting being read off the UI thread. A newer choice, deletion or synchronous open voids
+/// it; the review generation tells whether the screen changed while it was read.
+#[derive(Debug, Default)]
+pub struct MeetingLoad {
+    seq: u64,
+    pending: Option<(String, u64)>,
+}
+
+impl MeetingLoad {
+    pub fn start(&mut self, id: &str, generation: u64) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.pending = Some((id.to_string(), generation));
+        self.seq
+    }
+
+    pub fn cancel(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.pending = None;
+    }
+
+    pub fn pending_id(&self) -> Option<&str> {
+        self.pending.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// The review generation the load started from, unless the load was voided.
+    pub fn finish(&mut self, seq: u64) -> Option<u64> {
+        if seq != self.seq {
+            return None;
+        }
+        self.pending.take().map(|(_, generation)| generation)
+    }
+}
+
 pub struct AppState {
     pub controller: Arc<AppController>,
     pub main_window: Option<window::Id>,
@@ -424,7 +462,7 @@ pub struct AppState {
     pub qwen: QwenModelsStatus,
     pub review: ReviewState,
     pub meeting_audio: Option<PathBuf>,
-    pub meeting_load_seq: u64,
+    pub meeting_load: MeetingLoad,
     pub meeting_scroll: widget::Id,
 
     pub history_query: String,
@@ -667,6 +705,20 @@ mod tests {
         inputs.apply(&mut settings).unwrap();
         assert_eq!(settings.beam_size, 5);
         assert_eq!(settings.sink_name, None);
+    }
+
+    #[test]
+    fn a_newer_choice_voids_a_meeting_still_being_read() {
+        let mut load = MeetingLoad::default();
+        let first = load.start("a", 7);
+        let second = load.start("b", 7);
+        assert_eq!(load.pending_id(), Some("b"));
+        assert_eq!(load.finish(first), None, "the older read is dropped");
+        assert_eq!(load.finish(second), Some(7));
+        assert_eq!(load.pending_id(), None);
+        let third = load.start("c", 8);
+        load.cancel();
+        assert_eq!(load.finish(third), None);
     }
 
     #[test]

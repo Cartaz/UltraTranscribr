@@ -289,7 +289,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         qwen: controller.qwen_status(),
         review: ReviewState::default(),
         meeting_audio: None,
-        meeting_load_seq: 0,
+        meeting_load: Default::default(),
         meeting_scroll: widget::Id::unique(),
         history_query: String::new(),
         history: Vec::new(),
