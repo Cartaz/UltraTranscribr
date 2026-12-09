@@ -89,8 +89,71 @@ struct CacheKey {
     selected: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct NineSliceKey {
+    radius_tenths: u16,
+    kind: NeuKind,
+    selected: bool,
+}
+
+struct NineSliceShadow {
+    tl: adv_image::Handle,
+    top: adv_image::Handle,
+    tr: adv_image::Handle,
+    left: adv_image::Handle,
+    right: adv_image::Handle,
+    bl: adv_image::Handle,
+    bottom: adv_image::Handle,
+    br: adv_image::Handle,
+}
+
+impl NineSliceShadow {
+    fn slice_rgba(src: &[u8], src_w: u32, x0: u32, y0: u32, w: u32, h: u32) -> adv_image::Handle {
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        let stride = (src_w as usize) * 4;
+        let row_bytes = (w as usize) * 4;
+        for row in 0..h as usize {
+            let src_off = (y0 as usize + row) * stride + (x0 as usize) * 4;
+            let dst_off = row * row_bytes;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        }
+        adv_image::Handle::from_rgba(w, h, out)
+    }
+
+    fn build(radius: f32, params: ShadowParams, selected: bool) -> Self {
+        let max_off = params
+            .dark_offset
+            .0
+            .abs()
+            .max(params.dark_offset.1.abs())
+            .max(params.light_offset.0.abs())
+            .max(params.light_offset.1.abs());
+        let inset = (radius + max_off).ceil().max(1.0) as u32;
+        let pad = params.pad;
+        let ref_w = inset * 2 + 4;
+        let ref_h = inset * 2 + 4;
+        let full_w = ref_w + pad * 2;
+        let full_h = ref_h + pad * 2;
+        let rgba = rasterize_dual_shadow_rgba(ref_w, ref_h, radius, params, selected, 1);
+        let c = pad + inset;
+        let mid_x = c + 1;
+        let mid_y = c + 1;
+        Self {
+            tl: Self::slice_rgba(&rgba, full_w, 0, 0, c, c),
+            top: Self::slice_rgba(&rgba, full_w, mid_x, 0, 1, c),
+            tr: Self::slice_rgba(&rgba, full_w, full_w - c, 0, c, c),
+            left: Self::slice_rgba(&rgba, full_w, 0, mid_y, c, 1),
+            right: Self::slice_rgba(&rgba, full_w, full_w - c, mid_y, c, 1),
+            bl: Self::slice_rgba(&rgba, full_w, 0, full_h - c, c, c),
+            bottom: Self::slice_rgba(&rgba, full_w, mid_x, full_h - c, 1, c),
+            br: Self::slice_rgba(&rgba, full_w, full_w - c, full_h - c, c, c),
+        }
+    }
+}
+
 struct ShadowCache {
     map: HashMap<CacheKey, (u64, adv_image::Handle)>,
+    nine_slice: HashMap<NineSliceKey, NineSliceShadow>,
     tick: u64,
     max_entries: usize,
 }
@@ -99,9 +162,33 @@ impl ShadowCache {
     fn new(max_entries: usize) -> Self {
         Self {
             map: HashMap::new(),
+            nine_slice: HashMap::new(),
             tick: 0,
             max_entries,
         }
+    }
+
+    fn get_or_build_nine_slice(
+        &mut self,
+        key: NineSliceKey,
+        params: ShadowParams,
+    ) -> [adv_image::Handle; 8] {
+        if !self.nine_slice.contains_key(&key) && self.nine_slice.len() >= 32 {
+            self.nine_slice.clear();
+        }
+        let entry = self.nine_slice.entry(key).or_insert_with(|| {
+            NineSliceShadow::build(key.radius_tenths as f32 / 10.0, params, key.selected)
+        });
+        [
+            entry.tl.clone(),
+            entry.top.clone(),
+            entry.tr.clone(),
+            entry.left.clone(),
+            entry.right.clone(),
+            entry.bl.clone(),
+            entry.bottom.clone(),
+            entry.br.clone(),
+        ]
     }
 
     fn get_or_build_raised(&mut self, key: CacheKey, params: ShadowParams) -> adv_image::Handle {
@@ -155,7 +242,7 @@ impl ShadowCache {
 }
 
 thread_local! {
-    static SHADOW_CACHE: RefCell<ShadowCache> = RefCell::new(ShadowCache::new(24));
+    static SHADOW_CACHE: RefCell<ShadowCache> = RefCell::new(ShadowCache::new(64));
 }
 
 #[inline]
@@ -203,19 +290,20 @@ fn blend_over(dst: &mut [f32; 4], src_r: f32, src_g: f32, src_b: f32, src_a: f32
     dst[3] = src_a + dst[3] * inv;
 }
 
-/// Rasterize analytical dual Gaussian shadows (plus optional selected orange glow) at 0.5x scale.
-fn rasterize_dual_shadow(
+/// Rasterize analytical dual Gaussian shadows (plus optional selected orange glow).
+fn rasterize_dual_shadow_rgba(
     w: u32,
     h: u32,
     radius: f32,
     p: ShadowParams,
     selected: bool,
-) -> adv_image::Handle {
+    step: u32,
+) -> Vec<u8> {
     let pad = p.pad;
     let full_w = w.saturating_add(pad * 2).max(2);
     let full_h = h.saturating_add(pad * 2).max(2);
-    let img_w = full_w.div_ceil(2).max(1);
-    let img_h = full_h.div_ceil(2).max(1);
+    let img_w = full_w.div_ceil(step).max(1);
+    let img_h = full_h.div_ceil(step).max(1);
     let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
 
     let wf = w as f32;
@@ -228,13 +316,15 @@ fn rasterize_dual_shadow(
 
     let inner_skip_x = (bx - r - 3.0).max(0.0);
     let inner_skip_y = (by - r - 3.0).max(0.0);
+    let step_f = step as f32;
+    let half_step = step_f * 0.5;
 
     for y in 0..img_h {
-        let py = (y as f32 * 2.0 + 1.0) - cy;
+        let py = (y as f32 * step_f + half_step) - cy;
         let row_offset = (y as usize) * (img_w as usize) * 4;
         let skip_row = py.abs() < inner_skip_y;
         for x in 0..img_w {
-            let px = (x as f32 * 2.0 + 1.0) - cx;
+            let px = (x as f32 * step_f + half_step) - cx;
             if skip_row && px.abs() < inner_skip_x {
                 continue;
             }
@@ -272,6 +362,23 @@ fn rasterize_dual_shadow(
         }
     }
 
+    rgba
+}
+
+/// Rasterize analytical dual Gaussian shadows (plus optional selected orange glow) at 0.5x scale.
+fn rasterize_dual_shadow(
+    w: u32,
+    h: u32,
+    radius: f32,
+    p: ShadowParams,
+    selected: bool,
+) -> adv_image::Handle {
+    let pad = p.pad;
+    let full_w = w.saturating_add(pad * 2).max(2);
+    let full_h = h.saturating_add(pad * 2).max(2);
+    let img_w = full_w.div_ceil(2).max(1);
+    let img_h = full_h.div_ceil(2).max(1);
+    let rgba = rasterize_dual_shadow_rgba(w, h, radius, p, selected, 2);
     adv_image::Handle::from_rgba(img_w, img_h, rgba)
 }
 
@@ -618,36 +725,119 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
         if let Some(params) = self.kind.shadow_params() {
             let w_px = bounds.width.round().max(1.0) as u32;
             let h_px = bounds.height.round().max(1.0) as u32;
-            let key = CacheKey {
-                w: w_px,
-                h: h_px,
-                radius_tenths: (self.radius * 10.0).round() as u16,
-                depth_tenths: 0,
-                kind: self.kind,
-                active: false,
-                selected: self.selected,
-            };
-            let handle =
-                SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_raised(key, params));
-            let pad = params.pad as f32;
-            let shadow_bounds = Rectangle {
-                x: bounds.x - pad,
-                y: bounds.y - pad,
-                width: w_px as f32 + pad * 2.0,
-                height: h_px as f32 + pad * 2.0,
-            };
-            renderer.draw_image(
-                adv_image::Image {
-                    handle,
-                    filter_method: adv_image::FilterMethod::Linear,
-                    rotation: iced::Radians(0.0),
-                    opacity: self.opacity,
-                    snap: false,
-                    border_radius: 0.0.into(),
-                },
-                shadow_bounds,
-                *viewport,
-            );
+            let max_off = params
+                .dark_offset
+                .0
+                .abs()
+                .max(params.dark_offset.1.abs())
+                .max(params.light_offset.0.abs())
+                .max(params.light_offset.1.abs());
+            // The tiles are built from the radius rounded to tenths: place them with the same one.
+            let radius_tenths = (self.radius * 10.0).round() as u16;
+            let inset_u32 = (radius_tenths as f32 / 10.0 + max_off).ceil().max(1.0) as u32;
+            if w_px >= inset_u32 * 2 + 2 && h_px >= inset_u32 * 2 + 2 {
+                let ns_key = NineSliceKey {
+                    radius_tenths,
+                    kind: self.kind,
+                    selected: self.selected,
+                };
+                let [tl, top, tr, left, right, bl, bottom, br] = SHADOW_CACHE
+                    .with(|cache| cache.borrow_mut().get_or_build_nine_slice(ns_key, params));
+                let pad = params.pad as f32;
+                let inset = inset_u32 as f32;
+                let c = pad + inset;
+                let wf = w_px as f32;
+                let hf = h_px as f32;
+                let mid_x = bounds.x + inset;
+                let mid_y = bounds.y + inset;
+                let mid_w = (wf - inset * 2.0).max(0.0);
+                let mid_h = (hf - inset * 2.0).max(0.0);
+                let right_x = bounds.x + wf - inset;
+                let bot_y = bounds.y + hf - inset;
+
+                let mut draw_piece = |handle: adv_image::Handle, rect: Rectangle| {
+                    if rect.width > 0.0 && rect.height > 0.0 {
+                        renderer.draw_image(
+                            adv_image::Image {
+                                handle,
+                                filter_method: adv_image::FilterMethod::Linear,
+                                rotation: iced::Radians(0.0),
+                                opacity: self.opacity,
+                                snap: false,
+                                border_radius: 0.0.into(),
+                            },
+                            rect,
+                            *viewport,
+                        );
+                    }
+                };
+                draw_piece(
+                    tl,
+                    Rectangle::new(
+                        iced::Point::new(bounds.x - pad, bounds.y - pad),
+                        Size::new(c, c),
+                    ),
+                );
+                draw_piece(
+                    top,
+                    Rectangle::new(iced::Point::new(mid_x, bounds.y - pad), Size::new(mid_w, c)),
+                );
+                draw_piece(
+                    tr,
+                    Rectangle::new(iced::Point::new(right_x, bounds.y - pad), Size::new(c, c)),
+                );
+                draw_piece(
+                    left,
+                    Rectangle::new(iced::Point::new(bounds.x - pad, mid_y), Size::new(c, mid_h)),
+                );
+                draw_piece(
+                    right,
+                    Rectangle::new(iced::Point::new(right_x, mid_y), Size::new(c, mid_h)),
+                );
+                draw_piece(
+                    bl,
+                    Rectangle::new(iced::Point::new(bounds.x - pad, bot_y), Size::new(c, c)),
+                );
+                draw_piece(
+                    bottom,
+                    Rectangle::new(iced::Point::new(mid_x, bot_y), Size::new(mid_w, c)),
+                );
+                draw_piece(
+                    br,
+                    Rectangle::new(iced::Point::new(right_x, bot_y), Size::new(c, c)),
+                );
+            } else {
+                let key = CacheKey {
+                    w: w_px,
+                    h: h_px,
+                    radius_tenths: (self.radius * 10.0).round() as u16,
+                    depth_tenths: 0,
+                    kind: self.kind,
+                    active: false,
+                    selected: self.selected,
+                };
+                let handle =
+                    SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_raised(key, params));
+                let pad = params.pad as f32;
+                let shadow_bounds = Rectangle {
+                    x: bounds.x - pad,
+                    y: bounds.y - pad,
+                    width: w_px as f32 + pad * 2.0,
+                    height: h_px as f32 + pad * 2.0,
+                };
+                renderer.draw_image(
+                    adv_image::Image {
+                        handle,
+                        filter_method: adv_image::FilterMethod::Linear,
+                        rotation: iced::Radians(0.0),
+                        opacity: self.opacity,
+                        snap: false,
+                        border_radius: 0.0.into(),
+                    },
+                    shadow_bounds,
+                    *viewport,
+                );
+            }
 
             let (border_width, mut border_color) = if let Some(col) = self.border_override {
                 (1.0, col)

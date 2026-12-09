@@ -29,7 +29,7 @@ const SETTINGS_PENDING: &str = "Salva le impostazioni modificate prima di avviar
 pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     let task = handle(state, message);
     if state.view == NavView::Meeting {
-        state.sync_review_rows();
+        return Task::batch([task, state.sync_review_rows()]);
     }
     task
 }
@@ -384,12 +384,57 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
         Message::MeetingSelect(id) => {
             state.view = NavView::Meeting;
             if state.review.id() == Some(id.as_str()) && !state.review.is_settled() {
+                // Staying here withdraws a switch still waiting for the save and any other
+                // meeting being read; a re-read of this one (it finished processing) goes on.
+                state.review.cancel_pending_open();
+                if state.meeting_load.pending_id() != Some(id.as_str()) {
+                    state.meeting_load.cancel();
+                }
                 return Task::none();
             }
+            // This choice replaces any meeting still being read (a new read of the same one
+            // keeps its reason).
             let ctrl = Arc::clone(&state.controller);
             match state.review.request_open(&id, &ctrl) {
-                Some(saving) => saving,
+                Some(saving) => {
+                    state.meeting_load.cancel();
+                    saving
+                }
                 None => open_meeting(state, &id),
+            }
+        }
+        Message::MeetingLoaded(seq, id, result) => {
+            let Some(start) = state.meeting_load.finish(seq) else {
+                return Task::none();
+            };
+            let (loaded, doubtful) = match result {
+                Ok(read) => read,
+                Err(e) => {
+                    state.notify(format!("Lettura della riunione non riuscita: {e}"));
+                    return Task::none();
+                }
+            };
+            let same = state.review.id() == Some(id.as_str());
+            if state.review.is_settled() {
+                if same && state.review.generation() != start.generation {
+                    // A write landed while reading: the copy read is older than the screen.
+                    return read_meeting(state, &id, start.refresh);
+                }
+                return apply_loaded_meeting(state, &id, loaded, doubtful);
+            }
+            // Something was typed while the meeting was read: it must not be discarded.
+            let ctrl = Arc::clone(&state.controller);
+            if same && start.refresh {
+                // The segments being edited no longer exist: the edits become drafts.
+                reload_unsettled(state, &id)
+            } else if same {
+                // The meeting is on screen and being edited: the copy read adds nothing.
+                Task::none()
+            } else {
+                state
+                    .review
+                    .request_open(&id, &ctrl)
+                    .unwrap_or_else(|| apply_loaded_meeting(state, &id, loaded, doubtful))
             }
         }
         Message::Review(message) => review(state, message),
@@ -711,22 +756,18 @@ fn tick(state: &mut AppState) -> Task<Message> {
     state.meeting_runtime = runtime;
     if ended {
         state.refresh_archive();
-        // A finished meeting never takes the place of a review being edited.
-        let free = state.review.id().is_none_or(|open| open == id);
+        // A finished meeting never takes the place of a review being edited or opened.
+        let free = state
+            .meeting_load
+            .pending_id()
+            .or(state.review.id())
+            .is_none_or(|open| open == id);
         let settled = state.review.is_settled();
         if completed && settled && (free || state.view != NavView::Meeting) {
-            tasks.push(open_meeting(state, &id));
-        } else if completed && free && !settled {
+            tasks.push(read_meeting(state, &id, true));
+        } else if completed && !settled && state.review.id() == Some(id.as_str()) {
             // The segments on screen no longer exist.
-            match state.review.store_before_reload(&ctrl) {
-                Ok(lost) => {
-                    tasks.push(open_meeting(state, &id));
-                    if let Some(e) = lost {
-                        state.notify(format!("Una modifica non è stata applicata: {e}"));
-                    }
-                }
-                Err(e) => state.notify(e),
-            }
+            tasks.push(reload_unsettled(state, &id));
         }
     }
     if state.player_owns(PlayerTarget::Meeting) && ctrl.player.is_playing() {
@@ -755,6 +796,7 @@ fn confirmed(state: &mut AppState, action: ConfirmAction) -> Task<Message> {
                     state.review.close();
                     state.meeting_audio = None;
                 }
+                state.meeting_load.cancel_for(&id);
                 state.live_sessions = ctrl.live_sessions_snapshot();
                 "Trascrizione eliminata."
             })
@@ -893,19 +935,77 @@ fn start_meeting(state: &mut AppState) -> Task<Message> {
     )
 }
 
+/// Loads a meeting off the UI thread so parsing large JSON files never blocks a 120Hz frame.
 pub fn open_meeting(state: &mut AppState, id: &str) -> Task<Message> {
+    read_meeting(state, id, false)
+}
+
+/// `refresh`: the meeting changed on disk, so the read replaces even a screen being edited.
+fn read_meeting(state: &mut AppState, id: &str, refresh: bool) -> Task<Message> {
+    let seq = state
+        .meeting_load
+        .start(id, state.review.generation(), refresh);
     let ctrl = Arc::clone(&state.controller);
-    let loaded = ctrl.get_meeting(id);
-    if loaded.is_none() {
-        state.notify("Riunione non trovata.");
+    let target = id.to_string();
+    let id_for_msg = target.clone();
+    background(
+        move || {
+            let loaded = ctrl.get_meeting(&target).map(Arc::new);
+            let doubtful = ctrl
+                .history
+                .read_quality_issues(&target)
+                .iter()
+                .any(|issue| !is_recovered(issue));
+            (loaded, doubtful)
+        },
+        move |read| Message::MeetingLoaded(seq, id_for_msg, read),
+    )
+}
+
+/// Replaces the open meeting while edits are unsaved: they become drafts first, then the
+/// meeting is read in the same step so the drafts it restores are the ones just stored.
+fn reload_unsettled(state: &mut AppState, id: &str) -> Task<Message> {
+    let ctrl = Arc::clone(&state.controller);
+    match state.review.store_before_reload(&ctrl) {
+        Ok(lost) => {
+            let task = open_meeting_sync(state, id);
+            if let Some(e) = lost {
+                state.notify(format!("Una modifica non è stata applicata: {e}"));
+            }
+            task
+        }
+        Err(e) => {
+            state.notify(e);
+            Task::none()
+        }
     }
+}
+
+pub fn open_meeting_sync(state: &mut AppState, id: &str) -> Task<Message> {
+    // A read of this meeting still running would bring back an older copy.
+    state.meeting_load.cancel_for(id);
+    let ctrl = Arc::clone(&state.controller);
+    let loaded = ctrl.get_meeting(id).map(Arc::new);
     let doubtful = ctrl
         .history
         .read_quality_issues(id)
         .iter()
         .any(|issue| !is_recovered(issue));
+    apply_loaded_meeting(state, id, loaded, doubtful)
+}
+
+fn apply_loaded_meeting(
+    state: &mut AppState,
+    id: &str,
+    loaded: Option<Arc<ut_infra::meeting_store::LoadedMeeting>>,
+    doubtful: bool,
+) -> Task<Message> {
+    let ctrl = Arc::clone(&state.controller);
+    if loaded.is_none() {
+        state.notify("Riunione non trovata.");
+    }
     let reopened = state.review.id() == Some(id);
-    if let Some(notice) = state.review.open(loaded, doubtful) {
+    if let Some(notice) = state.review.open_arc(loaded, doubtful) {
         state.notify(notice);
     }
     let mut tasks = Vec::new();

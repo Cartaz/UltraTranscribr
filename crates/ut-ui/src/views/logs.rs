@@ -5,7 +5,9 @@ use iced::{Alignment, Element, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, styles};
 
 use crate::state::{AppState, Message};
-use crate::widgets::{COLOR_MUTED_DARK, FONT_MONO, card, card_head, help_text, neu_btn};
+use crate::widgets::{
+    COLOR_MUTED_DARK, FONT_MONO, card, card_head, help_text, neu_btn, virtual_text,
+};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let auto_scroll = checkbox(state.log_auto_scroll)
@@ -21,11 +23,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .color(COLOR_MUTED_DARK)
             .into()
     } else {
-        text(&state.log_text)
-            .size(12)
-            .font(FONT_MONO)
-            .color(ThemeTokens::TEXT)
-            .into()
+        virtual_text(&state.log_text, 12.0, FONT_MONO, ThemeTokens::TEXT).into()
     };
 
     let logs_card = card(

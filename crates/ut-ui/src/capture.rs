@@ -237,7 +237,7 @@ pub fn update(state: &mut AppState, message: CaptureMsg) -> Option<Task<Message>
                 }
                 _ => state.view = NavView::Live,
             }
-            state.sync_review_rows();
+            let rows = state.sync_review_rows();
             let scroll = iced::widget::operation::scroll_to(
                 state.meeting_scroll.clone(),
                 scrollable::AbsoluteOffset { x: 0.0, y: scroll },
@@ -247,7 +247,8 @@ pub fn update(state: &mut AppState, message: CaptureMsg) -> Option<Task<Message>
                 window::screenshot(window)
                     .map(move |s| Message::Capture(CaptureMsg::Saved(step, s)))
             });
-            Some(Task::batch([scroll, shot]))
+            // The page scroll runs after the row anchoring, which would otherwise undo it.
+            Some(Task::batch([rows.chain(scroll), shot]))
         }
         CaptureMsg::Saved(step, shot) => {
             let _ = std::fs::create_dir_all(&capture.output_dir);

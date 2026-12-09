@@ -13,7 +13,7 @@ mod test_support;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use suite_platform::LogBuffer;
@@ -73,7 +73,53 @@ pub struct AppController {
     meeting_batch: Mutex<Vec<MeetingBatchJob>>,
     models: Mutex<models::ModelsState>,
     dictation: Mutex<Option<dictation::DictationHandle>>,
+    /// Open until the startup cleanup of stale virtual sinks has run.
+    stale_routes: StartupGate,
 }
+
+/// Lets work wait for a one-off startup step that runs on a background thread.
+#[derive(Default)]
+struct StartupGate {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl StartupGate {
+    fn open(&self) {
+        *locked(&self.done) = true;
+        self.changed.notify_all();
+    }
+
+    /// Returns whether the step finished within `timeout`; gives up early once `cancel` fires.
+    fn wait(&self, timeout: Duration, cancel: &CancellationToken) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = locked(&self.done);
+        while !*done && !cancel.is_cancelled() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            done = self
+                .changed
+                .wait_timeout(done, left.min(Duration::from_millis(50)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        *done
+    }
+}
+
+/// Opens a [`StartupGate`] when dropped, including during a panic unwind.
+struct GateOpener<'a>(&'a StartupGate);
+
+impl Drop for GateOpener<'_> {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Bounds how long a new stream route waits for the startup cleanup.
+const STALE_ROUTES_WAIT: Duration = Duration::from_secs(5);
 
 impl AppController {
     pub fn new(paths: AppPaths, project_root: PathBuf) -> Arc<Self> {
@@ -135,6 +181,7 @@ impl AppController {
             meeting_batch: Mutex::new(Vec::new()),
             models: Mutex::new(models::ModelsState::new(qwen)),
             dictation: Mutex::new(None),
+            stale_routes: StartupGate::default(),
             history,
             meetings,
             log_buffer,
@@ -150,10 +197,24 @@ impl AppController {
         let _ = self
             .history
             .migrate_legacy_session_names(&self.paths.data_dir.join("session-names.json"));
-        let cleaned = cleanup_stale_routes(&self.paths.audio_routes_path);
-        if cleaned > 0 {
-            self.log_buffer
-                .info(format!("Ripuliti {cleaned} sink virtuali obsoleti"));
+        // Unloads every sink of ours, so new routes wait for it (`open_source`).
+        let controller = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("ut-audio-cleanup".to_string())
+            .spawn(move || {
+                // Opens the gate even if the cleanup panics, or every route would time out.
+                let gate = GateOpener(&controller.stale_routes);
+                let cleaned = cleanup_stale_routes(&controller.paths.audio_routes_path);
+                drop(gate);
+                if cleaned > 0 {
+                    controller
+                        .log_buffer
+                        .info(format!("Ripuliti {cleaned} sink virtuali obsoleti"));
+                }
+            });
+        if let Err(e) = spawned {
+            self.stale_routes.open();
+            tracing::error!("Pulizia dei sink virtuali non eseguita: {e}");
         }
         let controller = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -317,6 +378,35 @@ impl AppController {
         query_audio_inventory().unwrap_or_default()
     }
 
+    /// Opens a capture input; an isolated application route waits for the startup cleanup,
+    /// which would otherwise unload its sink. `None` when `cancel` fired while waiting.
+    fn open_source(
+        &self,
+        settings: &Settings,
+        source: &str,
+        selected: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<live::ResolvedInput>, String> {
+        if source == "application" && !self.stale_routes.wait(STALE_ROUTES_WAIT, cancel) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // The cleanup still running would unload the new sink.
+            return Err(
+                "Pulizia dei sink virtuali ancora in corso: riprova tra qualche secondo"
+                    .to_string(),
+            );
+        }
+        live::open_input(
+            &self.query_audio_inventory(),
+            settings,
+            self.paths.audio_routes_path.clone(),
+            source,
+            selected,
+        )
+        .map(Some)
+    }
+
     pub fn run_diagnostics(&self) -> String {
         run_audio_diagnostics()
     }
@@ -453,5 +543,47 @@ impl AppController {
         if let Err(e) = self.whisper.stop() {
             self.error(&e);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_route_waits_for_the_startup_cleanup() {
+        let gate = Arc::new(StartupGate::default());
+        let never = CancellationToken::new();
+        assert!(!gate.wait(Duration::from_millis(10), &never));
+        let opener = Arc::clone(&gate);
+        let cleanup = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            opener.open();
+        });
+        assert!(gate.wait(Duration::from_secs(5), &never));
+        cleanup.join().unwrap();
+        assert!(gate.wait(Duration::ZERO, &never));
+    }
+
+    #[test]
+    fn a_cleanup_that_panics_still_opens_the_gate() {
+        let gate = Arc::new(StartupGate::default());
+        let held = Arc::clone(&gate);
+        let cleanup = std::thread::spawn(move || {
+            let _open = GateOpener(&held);
+            panic!("cleanup failed");
+        });
+        assert!(cleanup.join().is_err());
+        assert!(gate.wait(Duration::ZERO, &CancellationToken::new()));
+    }
+
+    #[test]
+    fn a_stopped_capture_does_not_wait_for_the_cleanup() {
+        let gate = StartupGate::default();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let started = Instant::now();
+        assert!(!gate.wait(Duration::from_secs(5), &stop));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

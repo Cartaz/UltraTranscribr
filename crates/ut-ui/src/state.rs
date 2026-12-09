@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::widget::{self, svg};
-use iced::{Size, window};
+use iced::widget;
+use iced::{Size, Task, window};
 use suite_dbus::tray::{SimpleTrayEvent, SimpleTrayHandle};
 use ut_core::languages::meeting_language;
 use ut_core::models::{RecordingInfo, TranscriptSession, TranscriptSessionSummary, session_title};
@@ -18,6 +18,7 @@ use ut_infra::controller::{
     MeetingRuntimeSnapshot, MeetingSourceSpec, ModelOperation,
 };
 use ut_infra::history_store::RecoveryAudioEntry;
+use ut_infra::meeting_store::LoadedMeeting;
 use ut_infra::portal_dictation::{InjectorEvent, PortalHub, PortalShortcutEvent};
 use ut_infra::whisper_models::WhisperModelInfo;
 use ut_infra::xpu_worker::QwenModelsStatus;
@@ -248,6 +249,12 @@ pub enum Message {
     BatchCancel,
     BatchClear,
     MeetingSelect(String),
+    /// Load sequence, meeting id, and the meeting read off the UI thread with its doubtful flag.
+    MeetingLoaded(
+        u64,
+        String,
+        Result<(Option<Arc<LoadedMeeting>>, bool), String>,
+    ),
     Review(ReviewMsg),
     Player(PlayerTarget, PlayerMsg),
 
@@ -382,13 +389,80 @@ pub fn parse_speakers(raw: &str) -> Result<u32, String> {
     parse_number::<u32>(raw, "Interlocutori").and_then(ut_infra::controller::validate_speakers)
 }
 
+/// The meeting being read off the UI thread. A newer choice, deletion or synchronous open voids
+/// it; the review generation tells whether the screen changed while it was read.
+#[derive(Debug, Default)]
+pub struct MeetingLoad {
+    seq: u64,
+    pending: Option<PendingLoad>,
+}
+
+#[derive(Debug)]
+struct PendingLoad {
+    id: String,
+    generation: u64,
+    refresh: bool,
+}
+
+/// What a finished read needs to know about the screen it started from.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoadStart {
+    pub generation: u64,
+    /// The meeting changed on disk (it finished processing): the copy on screen is stale.
+    pub refresh: bool,
+}
+
+impl MeetingLoad {
+    pub fn start(&mut self, id: &str, generation: u64, refresh: bool) -> u64 {
+        // A newer read of the same meeting keeps the reason of the one it replaces.
+        let refresh = refresh
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.id == id && p.refresh);
+        self.seq = self.seq.wrapping_add(1);
+        self.pending = Some(PendingLoad {
+            id: id.to_string(),
+            generation,
+            refresh,
+        });
+        self.seq
+    }
+
+    pub fn cancel(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.pending = None;
+    }
+
+    /// Voids the read of `id` only; a read of another meeting is a choice still to honour.
+    pub fn cancel_for(&mut self, id: &str) {
+        if self.pending_id() == Some(id) {
+            self.cancel();
+        }
+    }
+
+    pub fn pending_id(&self) -> Option<&str> {
+        self.pending.as_ref().map(|p| p.id.as_str())
+    }
+
+    /// How the load started, unless the load was voided.
+    pub fn finish(&mut self, seq: u64) -> Option<LoadStart> {
+        if seq != self.seq {
+            return None;
+        }
+        self.pending.take().map(|p| LoadStart {
+            generation: p.generation,
+            refresh: p.refresh,
+        })
+    }
+}
+
 pub struct AppState {
     pub controller: Arc<AppController>,
     pub main_window: Option<window::Id>,
     pub window_size: Size,
     pub resized_at: Option<Instant>,
     pub view: NavView,
-    pub brand_svg: svg::Handle,
     pub tray: Option<SimpleTrayHandle>,
     pub closing: bool,
     pub dictation: DictationUi,
@@ -423,6 +497,7 @@ pub struct AppState {
     pub qwen: QwenModelsStatus,
     pub review: ReviewState,
     pub meeting_audio: Option<PathBuf>,
+    pub meeting_load: MeetingLoad,
     pub meeting_scroll: widget::Id,
 
     pub history_query: String,
@@ -564,10 +639,10 @@ impl AppState {
             - 4.0
     }
 
-    pub fn sync_review_rows(&mut self) {
+    pub fn sync_review_rows(&mut self) -> Task<Message> {
         let width = self.review_pane_width();
         self.review.set_pane_width(width);
-        self.review.prepare_rows();
+        self.review.prepare_rows()
     }
 
     pub fn select_history(&mut self, id: &str, profile: &str) {
@@ -665,6 +740,46 @@ mod tests {
         inputs.apply(&mut settings).unwrap();
         assert_eq!(settings.beam_size, 5);
         assert_eq!(settings.sink_name, None);
+    }
+
+    #[test]
+    fn a_newer_choice_voids_a_meeting_still_being_read() {
+        let mut load = MeetingLoad::default();
+        let first = load.start("a", 7, false);
+        let second = load.start("b", 7, false);
+        assert_eq!(load.pending_id(), Some("b"));
+        assert_eq!(load.finish(first), None, "the older read is dropped");
+        assert_eq!(
+            load.finish(second),
+            Some(LoadStart {
+                generation: 7,
+                refresh: false
+            })
+        );
+        assert_eq!(load.pending_id(), None);
+        let third = load.start("c", 8, false);
+        load.cancel();
+        assert_eq!(load.finish(third), None);
+    }
+
+    #[test]
+    fn a_read_of_another_meeting_survives_a_reload_and_keeps_its_reason() {
+        let mut load = MeetingLoad::default();
+        let chosen = load.start("b", 1, false);
+        load.cancel_for("a");
+        assert_eq!(load.pending_id(), Some("b"), "the choice of b still stands");
+        load.cancel_for("b");
+        assert_eq!(load.finish(chosen), None);
+        load.start("a", 2, true);
+        let again = load.start("a", 3, false);
+        assert_eq!(
+            load.finish(again),
+            Some(LoadStart {
+                generation: 3,
+                refresh: true
+            }),
+            "re-reading a finished meeting must still replace the stale screen"
+        );
     }
 
     #[test]

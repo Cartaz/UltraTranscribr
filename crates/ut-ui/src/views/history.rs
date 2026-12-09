@@ -1,7 +1,7 @@
 //! History and recovered audio.
 
 use iced::widget::{Column, button, column, container, row, scrollable, text};
-use iced::{Alignment, Border, Element, Length, Padding};
+use iced::{Alignment, Border, Element, Font, Length, Padding};
 use suite_ui::{NeuKind, NeuSurface, ThemeTokens, neu_inset, styles};
 use ut_core::languages::{language_name, model_name, source_name, status_name};
 use ut_core::models::session_title;
@@ -11,7 +11,7 @@ use crate::state::{AppState, ChoiceItem, ConfirmAction, Message, PlayerTarget};
 use crate::views::player;
 use crate::widgets::{
     COLOR_MUTED_DARK, FONT_BOLD, accent_help, card, card_head, empty_state, field_label, help_text,
-    metric_row, neu_btn, neu_combo, neu_field,
+    metric_row, neu_btn, neu_combo, neu_field, virtual_text,
 };
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -329,7 +329,7 @@ fn view_history_detail_card(state: &AppState) -> Element<'_, Message> {
         .color(COLOR_MUTED_DARK)
         .into()
     } else {
-        text(content).size(13).color(ThemeTokens::TEXT).into()
+        virtual_text(content, 13.0, Font::DEFAULT, ThemeTokens::TEXT).into()
     };
     body = body.push(
         neu_inset(

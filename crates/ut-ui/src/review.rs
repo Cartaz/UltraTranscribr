@@ -135,6 +135,9 @@ pub struct ReviewState {
     editors: HashMap<usize, text_editor::Content>,
     pane_width: f32,
     heights: Vec<RowHeight>,
+    measured: Vec<bool>,
+    /// Bumped whenever the meeting on screen is replaced.
+    generation: u64,
     offsets: Vec<f32>,
     list_offset: f32,
     index_offset: f32,
@@ -171,6 +174,8 @@ impl Default for ReviewState {
             editors: HashMap::new(),
             pane_width: 500.0,
             heights: Vec::new(),
+            measured: Vec::new(),
+            generation: 0,
             offsets: vec![0.0],
             list_offset: 0.0,
             index_offset: 0.0,
@@ -197,6 +202,10 @@ impl ReviewState {
             .as_ref()
             .map(|m| m.metadata.review_segments.as_slice())
             .unwrap_or_default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn text_of(&self, index: usize) -> &str {
@@ -272,6 +281,15 @@ impl ReviewState {
         loaded: Option<LoadedMeeting>,
         quality_notice: bool,
     ) -> Option<&'static str> {
+        self.open_arc(loaded.map(Arc::new), quality_notice)
+    }
+
+    /// Loads an `Arc`-wrapped meeting (e.g. returned from a background reader) without re-wrapping.
+    pub fn open_arc(
+        &mut self,
+        loaded: Option<Arc<LoadedMeeting>>,
+        quality_notice: bool,
+    ) -> Option<&'static str> {
         self.edits.clear();
         self.name_drafts.clear();
         self.queue.clear();
@@ -309,8 +327,9 @@ impl ReviewState {
                 None
             };
         }
-        self.loaded = loaded.map(Arc::new);
-        self.rebuild();
+        self.loaded = loaded;
+        self.generation += 1;
+        self.rebuild(None);
         notice
     }
 
@@ -321,12 +340,14 @@ impl ReviewState {
 
     fn replace(&mut self, loaded: Arc<LoadedMeeting>) {
         // An edit must not move to another segment; its draft stays stored for recovery.
-        if let Some(old) = &self.loaded {
+        let prev = self.loaded.clone();
+        if let Some(old) = &prev {
             self.edits
                 .retain(|&index, _| old.review_keys.get(index) == loaded.review_keys.get(index));
         }
         self.loaded = Some(loaded);
-        self.rebuild();
+        self.generation += 1;
+        self.rebuild(prev.as_deref());
     }
 
     /// Keeps what is not stored yet before the segments on screen are replaced: text becomes a
@@ -361,7 +382,9 @@ impl ReviewState {
     }
 
     /// Refreshes everything derived from the loaded meeting.
-    fn rebuild(&mut self) {
+    /// When `prev` has the same segment count, only rows whose text or note changed are invalidated
+    /// instead of re-shaping all segments synchronously on the UI thread.
+    fn rebuild(&mut self, prev: Option<&LoadedMeeting>) {
         let mut ids = BTreeSet::new();
         if let Some(loaded) = &self.loaded {
             let is_speaker = |id: &str| id.starts_with("SPEAKER_");
@@ -392,14 +415,53 @@ impl ReviewState {
         } else {
             self.speakers.clear();
         }
-        self.timeline =
-            ReviewTimeline::from_intervals(self.segments().iter().map(|s| (s.start, s.end)));
         let count = self.segments().len();
+        let same_shape = prev.is_some_and(|old| {
+            old.metadata.review_segments.len() == count
+                && self.heights.len() == count
+                && self.measured.len() == count
+        });
+        let same_times = same_shape
+            && prev.is_some_and(|old| {
+                old.metadata
+                    .review_segments
+                    .iter()
+                    .zip(self.segments())
+                    .all(|(a, b)| a.start == b.start && a.end == b.end)
+            });
+        if !same_times {
+            self.timeline =
+                ReviewTimeline::from_intervals(self.segments().iter().map(|s| (s.start, s.end)));
+        }
         self.edits.retain(|index, _| *index < count);
         self.selected = self.selected.min(count.saturating_sub(1));
         self.editors.retain(|index, _| *index < count);
         self.sync_editors();
-        self.measure_all();
+
+        if same_shape && let Some(old) = prev {
+            let mut changed_indices = Vec::new();
+            let old_segs = &old.metadata.review_segments;
+            let new_segs = self.segments();
+            let new_keys = self.loaded.as_ref().map(|m| &m.review_keys);
+            for i in 0..count {
+                // A changed key drops the draft that was measured in place of the text.
+                if old_segs[i].text != new_segs[i].text
+                    || old.review_keys.get(i) != new_keys.and_then(|k| k.get(i))
+                    || segment_note_differs(&old_segs[i], &new_segs[i])
+                {
+                    changed_indices.push(i);
+                }
+            }
+            if !changed_indices.is_empty() {
+                for i in changed_indices {
+                    self.heights[i] = self.estimate_row(i);
+                    self.measured[i] = false;
+                }
+                self.layout();
+            }
+        } else {
+            self.invalidate_heights();
+        }
     }
 
     /// Realigns open editors with text changed elsewhere (undo, reload).
@@ -416,8 +478,62 @@ impl ReviewState {
         }
     }
 
-    /// Keeps an editor ready for every row that can be drawn.
-    pub fn prepare_rows(&mut self) {
+    /// Measures any unmeasured rows in `range` using exact font shaping, updating layout if needed.
+    fn measure_range(&mut self, range: Range<usize>) -> bool {
+        let mut any_changed = false;
+        for index in range {
+            if index < self.measured.len() && !self.measured[index] {
+                let exact = self.measure_row(index);
+                self.measured[index] = true;
+                // The editor height is used on its own: keep it exact even when the row's
+                // total (all the layout depends on) did not move.
+                let before = std::mem::replace(&mut self.heights[index], exact);
+                any_changed |= (row_height(exact) - row_height(before)).abs() > 0.5;
+            }
+        }
+        if any_changed {
+            self.layout();
+        }
+        any_changed
+    }
+
+    /// Keeps an editor ready (and exact row heights measured) for every row that can be drawn.
+    ///
+    /// Rows measured above the top of the list change its scroll range: the list is scrolled by
+    /// the same amount (the returned task), so the rows on screen stay where they are.
+    pub fn prepare_rows(&mut self) -> Task<Message> {
+        let mut scroll = Task::none();
+        if self.mode != ReviewLayoutMode::Columns {
+            let before = self.list_offset;
+            let anchor = (before > 0.0).then(|| {
+                let row = self
+                    .offsets
+                    .partition_point(|y| *y <= before)
+                    .saturating_sub(1);
+                (row, before - self.offsets[row])
+            });
+            for _ in 0..3 {
+                let rows = self.visible_rows();
+                if !self.measure_range(rows) {
+                    break;
+                }
+                if let Some((row, into)) = anchor {
+                    let max = (self.offsets.last().copied().unwrap_or(0.0) - LIST_HEIGHT).max(0.0);
+                    self.list_offset = (self.offsets[row] + into).min(max);
+                }
+            }
+            if (self.list_offset - before).abs() > 0.5 {
+                scroll = widget::operation::scroll_to(
+                    self.list_id.clone(),
+                    scrollable::AbsoluteOffset {
+                        x: 0.0,
+                        y: self.list_offset,
+                    },
+                );
+            }
+        } else if self.selected < self.segments().len() {
+            self.measure_range(self.selected..self.selected + 1);
+        }
         let wanted: BTreeSet<usize> = match self.mode {
             ReviewLayoutMode::Columns => std::iter::once(self.selected)
                 .filter(|i| *i < self.segments().len())
@@ -431,6 +547,7 @@ impl ReviewState {
                 self.editors.insert(index, content);
             }
         }
+        scroll
     }
 
     // ---- Geometry ----
@@ -438,7 +555,7 @@ impl ReviewState {
     pub fn set_pane_width(&mut self, width: f32) {
         if (self.pane_width - width).abs() >= 1.0 {
             self.pane_width = width;
-            self.measure_all();
+            self.invalidate_heights();
         }
     }
 
@@ -454,12 +571,30 @@ impl ReviewState {
         (self.pane_width - 2.0 * (ROW_PADDING + EDITOR_PADDING)).max(120.0)
     }
 
+    fn estimate_row(&self, index: usize) -> RowHeight {
+        let width = self.text_width();
+        let editor =
+            estimate_text_height(self.text_of(index), EDITOR_SIZE, width) + 2.0 * EDITOR_PADDING;
+        let note = self
+            .segments()
+            .get(index)
+            .filter(|s| has_segment_note(s))
+            .and_then(segment_note)
+            .map(|note| estimate_text_height(&note, NOTE_SIZE, width) + ROW_GAP)
+            .unwrap_or(0.0);
+        RowHeight {
+            editor: editor.max(EDITOR_MIN),
+            note,
+        }
+    }
+
     fn measure_row(&self, index: usize) -> RowHeight {
         let width = self.text_width();
         let editor = measure(self.text_of(index), EDITOR_SIZE, width) + 2.0 * EDITOR_PADDING;
         let note = self
             .segments()
             .get(index)
+            .filter(|s| has_segment_note(s))
             .and_then(segment_note)
             .map(|note| measure(&note, NOTE_SIZE, width) + ROW_GAP)
             .unwrap_or(0.0);
@@ -469,10 +604,11 @@ impl ReviewState {
         }
     }
 
-    fn measure_all(&mut self) {
-        self.heights = (0..self.segments().len())
-            .map(|index| self.measure_row(index))
-            .collect();
+    fn invalidate_heights(&mut self) {
+        let count = self.segments().len();
+        self.heights = (0..count).map(|index| self.estimate_row(index)).collect();
+        self.measured.clear();
+        self.measured.resize(count, false);
         self.layout();
     }
 
@@ -543,6 +679,16 @@ impl ReviewState {
                 self.index_offset,
             )
         } else {
+            // Rows above the target still hold estimates: measure the ones that will show, so
+            // the target is placed where it will really be drawn.
+            for _ in 0..3 {
+                let top = self.offsets.get(index).copied().unwrap_or(0.0);
+                let target = contain(top, self.row_height(index), self.list_offset);
+                let rows = window(&self.offsets, target, LIST_HEIGHT);
+                if !self.measure_range(rows.start.min(index)..rows.end.max(index + 1)) {
+                    break;
+                }
+            }
             (
                 self.list_id.clone(),
                 self.offsets.get(index).copied().unwrap_or(0.0),
@@ -602,6 +748,9 @@ impl ReviewState {
             self.edits.insert(index, text);
         }
         self.heights[index] = self.measure_row(index);
+        if index < self.measured.len() {
+            self.measured[index] = true;
+        }
         self.layout();
         Task::batch([self.schedule_checkpoint(), self.schedule_save()])
     }
@@ -712,6 +861,10 @@ impl ReviewState {
                 ))
             },
         )
+    }
+
+    pub fn cancel_pending_open(&mut self) {
+        self.pending_open = None;
     }
 
     /// Opens another meeting as soon as the edits of this one are stored.
@@ -939,6 +1092,37 @@ fn row_height(row: RowHeight) -> f32 {
     2.0 * ROW_PADDING + ROW_HEADER + ROW_GAP + row.editor + row.note
 }
 
+fn estimate_text_height(content: &str, size: f32, width: f32) -> f32 {
+    let line_height = size * 1.3;
+    let chars_per_line = (width / (size * 0.50)).floor().max(1.0) as usize;
+    let mut lines: usize = 0;
+    for raw_line in content.split('\n') {
+        let len = raw_line.chars().count();
+        lines += if len == 0 {
+            1
+        } else {
+            len.div_ceil(chars_per_line)
+        };
+    }
+    lines.max(1) as f32 * line_height
+}
+
+#[inline]
+fn has_segment_note(seg: &ReviewSegment) -> bool {
+    seg.uncertain
+        || seg.overlap_speakers.len() > 1
+        || !seg.alignment_warnings.is_empty()
+        || seg.quality_issues.is_some()
+}
+
+#[inline]
+fn segment_note_differs(a: &ReviewSegment, b: &ReviewSegment) -> bool {
+    a.uncertain != b.uncertain
+        || a.overlap_speakers != b.overlap_speakers
+        || a.alignment_warnings != b.alignment_warnings
+        || a.quality_issues != b.quality_issues
+}
+
 fn measure(content: &str, size: f32, width: f32) -> f32 {
     let paragraph = Paragraph::with_text(text::Text {
         content,
@@ -1103,7 +1287,7 @@ mod tests {
             .unwrap();
         let mut review = ReviewState::default();
         review.open(ctrl.get_meeting(&id), false);
-        review.prepare_rows();
+        let _ = review.prepare_rows();
         Fixture {
             _dir: dir,
             ctrl,
@@ -1332,7 +1516,7 @@ mod tests {
             let height: f32 = rows.clone().map(|i| f.review.row_height(i) + 8.0).sum();
             let drawn = f.review.space_before(&rows) + height + f.review.space_after(&rows);
             assert!((drawn - total).abs() < 1.0, "the scroll range is stable");
-            f.review.prepare_rows();
+            let _ = f.review.prepare_rows();
             assert!(rows.clone().all(|i| f.review.editor(i).is_some()));
             seen.extend(rows);
             y += LIST_HEIGHT;
@@ -1354,6 +1538,73 @@ mod tests {
         let _ = f.review.set_position(0.5);
         assert_eq!(f.review.active, vec![0]);
         assert_eq!(f.review.selected, 150);
+    }
+
+    #[test]
+    fn rows_measured_above_the_view_do_not_move_the_rows_on_screen() {
+        let mut f = fixture(200);
+        // Wide letters: the estimate is short of the real height.
+        let segments = (0..200).map(|i| segment(i, &"WWWW ".repeat(30))).collect();
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
+        let row = 120;
+        f.review.list_offset = f.review.offsets[row] + 5.0;
+        let estimated = f.review.list_offset;
+        let _ = f.review.prepare_rows();
+        assert!(
+            (f.review.list_offset - estimated).abs() > 1.0,
+            "rows above were measured taller"
+        );
+        assert!((f.review.list_offset - (f.review.offsets[row] + 5.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_reload_with_new_times_moves_the_playback_highlight() {
+        let mut f = fixture(3);
+        let segments = (0..3)
+            .map(|i| {
+                let mut row = segment(i, &format!("Intervento {i}"));
+                row.start += 100.0;
+                row.end += 100.0;
+                row
+            })
+            .collect();
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
+        let _ = f.review.set_position(100.5);
+        assert_eq!(f.review.active, vec![0]);
+    }
+
+    #[test]
+    fn a_dropped_draft_gives_its_row_back_the_stored_height() {
+        let mut f = fixture(3);
+        f.type_into(1, &"parola lunga ".repeat(40));
+        let draft_height = f.review.row_height(1);
+        // Same text, another segment: the draft no longer belongs to the row.
+        let segments = (0..3)
+            .map(|i| {
+                let mut row = segment(i, &format!("Intervento {i}"));
+                if i == 1 {
+                    row.source_word_start = Some(7);
+                }
+                row
+            })
+            .collect();
+        f.ctrl
+            .meetings
+            .set_diarization(&f.id, Vec::new(), segments, None, Some(2))
+            .unwrap();
+        f.review.reload(f.ctrl.get_meeting(&f.id).unwrap());
+        let _ = f.review.prepare_rows();
+        assert_eq!(f.review.text_of(1), "Intervento 1");
+        assert!(f.review.row_height(1) < draft_height);
+        assert_eq!(f.review.row_height(1), row_height(f.review.measure_row(1)));
     }
 
     #[test]
