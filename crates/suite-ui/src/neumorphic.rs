@@ -108,14 +108,7 @@ struct NineSliceShadow {
 }
 
 impl NineSliceShadow {
-    fn slice_rgba(
-        src: &[u8],
-        src_w: u32,
-        x0: u32,
-        y0: u32,
-        w: u32,
-        h: u32,
-    ) -> adv_image::Handle {
+    fn slice_rgba(src: &[u8], src_w: u32, x0: u32, y0: u32, w: u32, h: u32) -> adv_image::Handle {
         let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
         let stride = (src_w as usize) * 4;
         let row_bytes = (w as usize) * 4;
@@ -776,14 +769,41 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                         );
                     }
                 };
-                draw_piece(tl, Rectangle::new(iced::Point::new(bounds.x - pad, bounds.y - pad), Size::new(c, c)));
-                draw_piece(top, Rectangle::new(iced::Point::new(mid_x, bounds.y - pad), Size::new(mid_w, c)));
-                draw_piece(tr, Rectangle::new(iced::Point::new(right_x, bounds.y - pad), Size::new(c, c)));
-                draw_piece(left, Rectangle::new(iced::Point::new(bounds.x - pad, mid_y), Size::new(c, mid_h)));
-                draw_piece(right, Rectangle::new(iced::Point::new(right_x, mid_y), Size::new(c, mid_h)));
-                draw_piece(bl, Rectangle::new(iced::Point::new(bounds.x - pad, bot_y), Size::new(c, c)));
-                draw_piece(bottom, Rectangle::new(iced::Point::new(mid_x, bot_y), Size::new(mid_w, c)));
-                draw_piece(br, Rectangle::new(iced::Point::new(right_x, bot_y), Size::new(c, c)));
+                draw_piece(
+                    tl,
+                    Rectangle::new(
+                        iced::Point::new(bounds.x - pad, bounds.y - pad),
+                        Size::new(c, c),
+                    ),
+                );
+                draw_piece(
+                    top,
+                    Rectangle::new(iced::Point::new(mid_x, bounds.y - pad), Size::new(mid_w, c)),
+                );
+                draw_piece(
+                    tr,
+                    Rectangle::new(iced::Point::new(right_x, bounds.y - pad), Size::new(c, c)),
+                );
+                draw_piece(
+                    left,
+                    Rectangle::new(iced::Point::new(bounds.x - pad, mid_y), Size::new(c, mid_h)),
+                );
+                draw_piece(
+                    right,
+                    Rectangle::new(iced::Point::new(right_x, mid_y), Size::new(c, mid_h)),
+                );
+                draw_piece(
+                    bl,
+                    Rectangle::new(iced::Point::new(bounds.x - pad, bot_y), Size::new(c, c)),
+                );
+                draw_piece(
+                    bottom,
+                    Rectangle::new(iced::Point::new(mid_x, bot_y), Size::new(mid_w, c)),
+                );
+                draw_piece(
+                    br,
+                    Rectangle::new(iced::Point::new(right_x, bot_y), Size::new(c, c)),
+                );
             } else {
                 let key = CacheKey {
                     w: w_px,

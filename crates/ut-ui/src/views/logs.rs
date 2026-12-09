@@ -23,9 +23,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .color(COLOR_MUTED_DARK)
             .into()
     } else {
-        virtual_text(&state.log_text, 12.0, FONT_MONO, ThemeTokens::TEXT)
-            .anchor_bottom(state.log_auto_scroll)
-            .into()
+        virtual_text(&state.log_text, 12.0, FONT_MONO, ThemeTokens::TEXT).into()
     };
 
     let logs_card = card(

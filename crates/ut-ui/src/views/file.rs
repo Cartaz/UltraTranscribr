@@ -186,7 +186,6 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             Font::DEFAULT,
             ThemeTokens::TEXT,
         )
-        .anchor_bottom(true)
         .into()
     };
 

@@ -242,9 +242,7 @@ fn view_session<'a>(state: &'a AppState, sess: &'a LiveSessionSnapshot) -> Eleme
             .color(ThemeTokens::TEXT)
             .into()
     } else {
-        virtual_text(sess.text.as_str(), 14.0, Font::DEFAULT, ThemeTokens::TEXT)
-            .anchor_bottom(true)
-            .into()
+        virtual_text(sess.text.as_str(), 14.0, Font::DEFAULT, ThemeTokens::TEXT).into()
     };
     let transcript = neu_inset(
         scrollable(container(transcript_inner).padding(12).width(Length::Fill))
