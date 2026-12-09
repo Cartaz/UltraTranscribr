@@ -16,7 +16,7 @@ use ut_core::meeting_alignment::{
 use ut_core::models::{RecordingInfo, TranscriptSessionSummary};
 
 use super::file::parse_whisper_segments;
-use super::live::{CAPTURE_RATE, open_input};
+use super::live::CAPTURE_RATE;
 use super::{AppController, locked};
 use crate::audio::{PulseCaptureHandle, StreamRouteLease};
 use crate::media::{mix_recordings, normalize_media_to_flac, recording_info};
@@ -383,13 +383,7 @@ impl AppController {
         index: usize,
         spec: MeetingSourceSpec,
     ) -> Result<Track, String> {
-        let input = open_input(
-            &self.query_audio_inventory(),
-            &self.settings(),
-            self.paths.audio_routes_path.clone(),
-            &spec.source,
-            &spec.selected_input,
-        )?;
+        let input = self.open_source(&self.settings(), &spec.source, &spec.selected_input)?;
         let id = format!("source-{}", index + 1);
         let recorder = Arc::new(MicrophoneRecorder::new(
             format!("{}-{id}", run.id),

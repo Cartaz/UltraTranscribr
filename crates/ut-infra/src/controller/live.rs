@@ -434,13 +434,7 @@ impl AppController {
         source: &str,
         selected: &str,
     ) -> Result<bool, String> {
-        let input = open_input(
-            &self.query_audio_inventory(),
-            &session.settings,
-            self.paths.audio_routes_path.clone(),
-            source,
-            selected,
-        )?;
+        let input = self.open_source(&session.settings, source, selected)?;
         session.set(|s| s.source_path = input.label.clone());
         let recorder = if locked(&session.snapshot).record_audio {
             let recorder = Arc::new(MicrophoneRecorder::new(

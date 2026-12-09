@@ -14,7 +14,7 @@ use ut_core::dictation_stability::{StablePrefixCommitter, StablePrefixUpdate};
 use ut_core::inference_scheduler::InferencePriority;
 use ut_core::settings::Settings;
 
-use super::live::{CAPTURE_RATE, open_input, tail_chars};
+use super::live::{CAPTURE_RATE, tail_chars};
 use super::{AppController, locked};
 use crate::audio::PulseCaptureHandle;
 use crate::buffer_manager::BufferManager;
@@ -285,13 +285,7 @@ impl AppController {
         self: &Arc<Self>,
         session: &Arc<DictationSession>,
     ) -> Result<bool, String> {
-        let input = open_input(
-            &self.query_audio_inventory(),
-            &session.settings,
-            self.paths.audio_routes_path.clone(),
-            "microphone",
-            "",
-        )?;
+        let input = self.open_source(&session.settings, "microphone", "")?;
         let mut capture = locked(&session.capture);
         if session.stopping.is_cancelled() {
             return Ok(false);
