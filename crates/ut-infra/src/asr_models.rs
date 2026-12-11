@@ -104,6 +104,13 @@ impl AsrModelManager {
             .collect()
     }
 
+    /// Where a model is, or will be once downloaded.
+    pub fn model_path(&self, model: &str) -> Option<PathBuf> {
+        Self::asset(model)
+            .ok()
+            .map(|a| self.models_dir.join(a.filename))
+    }
+
     /// File name of a model, to recognize the one a running server holds.
     pub fn model_file_name(&self, model: &str) -> Option<&'static std::ffi::OsStr> {
         Self::asset(model)

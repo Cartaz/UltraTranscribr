@@ -591,22 +591,44 @@ fn timed_spans(segments: &[Value]) -> Option<Vec<(usize, String)>> {
                 ))
             })
             .collect();
-        if words.is_empty() {
-            let text = segment.get("text").and_then(Value::as_str).unwrap_or("");
+        let text = segment.get("text").and_then(Value::as_str).unwrap_or("");
+        // The text keeps the engine's own spacing (none between Chinese or Japanese words):
+        // each span is cut out of it after the last of its words.
+        let Some(word_ends) = word_offsets(text, &words) else {
             spans.push((sample(end), text.trim().to_string()));
             continue;
-        }
-        let mut current: Vec<&str> = Vec::new();
-        for (i, (_, word_end, word)) in words.iter().enumerate() {
-            current.push(word);
+        };
+        let mut from = 0;
+        for (i, (_, word_end, _)) in words.iter().enumerate() {
             let next_start = words.get(i + 1).map(|w| w.0);
             if next_start.is_none_or(|start| start - word_end >= WORD_PAUSE_S) {
-                spans.push((sample(*word_end), current.join(" ")));
-                current.clear();
+                let to = if next_start.is_none() {
+                    text.len()
+                } else {
+                    word_ends[i]
+                };
+                spans.push((sample(*word_end), text[from..to].trim().to_string()));
+                from = to;
             }
         }
     }
     Some(spans)
+}
+
+/// Byte offset in `text` just after each word, found in order; `None` if one is missing.
+fn word_offsets(text: &str, words: &[(f64, f64, &str)]) -> Option<Vec<usize>> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut at = 0;
+    words
+        .iter()
+        .map(|(_, _, word)| {
+            let start = at + text[at..].find(word)?;
+            at = start + word.len();
+            Some(at)
+        })
+        .collect()
 }
 
 fn voiced_frames(audio: &[f32]) -> impl Iterator<Item = usize> + '_ {
@@ -777,6 +799,27 @@ mod tests {
         w.accept("prima frase. seconda", &one, false);
         assert_eq!(w.committer.committed_text(), "prima frase.");
         assert_eq!(w.audio.len(), RATE * 14);
+    }
+
+    #[test]
+    fn spans_keep_the_spacing_of_the_text() {
+        let word =
+            |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
+        let segment =
+            |text: &str, words: Vec<Value>| json!({"end": 4.0, "text": text, "words": words});
+        let zh = segment(
+            "你好世界",
+            vec![word("你好", 0.0, 1.0), word("世界", 2.0, 4.0)],
+        );
+        assert_eq!(
+            timed_spans(&[zh]).unwrap(),
+            vec![(RATE, "你好".to_string()), (4 * RATE, "世界".to_string())]
+        );
+        let unmatched = segment("altro testo", vec![word("parola", 0.0, 1.0)]);
+        assert_eq!(
+            timed_spans(&[unmatched]).unwrap(),
+            vec![(4 * RATE, "altro testo".to_string())]
+        );
     }
 
     #[test]

@@ -433,7 +433,11 @@ impl AppController {
         warm_up: bool,
         cancel: &CancellationToken,
     ) -> Result<AsrUser, String> {
-        let user = self.asr.acquire_user();
+        // Leases waiting for the same model never block each other's switch to it.
+        let user = match model.and_then(|m| self.asr_models.model_path(m.id())) {
+            Some(path) => self.asr.acquire_user_for(path),
+            None => self.asr.acquire_user(),
+        };
         if model.is_some_and(|m| m != AsrModel::Nano) {
             // A Nano reload in progress would only delay the switch.
             if let Some(load) = locked(&self.nano_load).as_ref() {
@@ -615,6 +619,8 @@ impl AppController {
                 .ensure_backend(Some(AsrModel::Nano), cfg.vad_filter, false, true, &cancel)
                 .await
                 && !cancel.is_cancelled()
+                // Giving way to a dictation that started meanwhile is not a failure.
+                && !self.is_dictating()
             {
                 loaded = false;
                 self.error(&format!(

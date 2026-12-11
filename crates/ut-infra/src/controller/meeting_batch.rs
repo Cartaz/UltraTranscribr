@@ -96,6 +96,9 @@ impl AppController {
             });
         }
         let status = self.refresh_meeting_models_status();
+        if status.transcription_model_missing {
+            return Err(super::meeting::transcription_model_missing());
+        }
         if !status.ready {
             return Err("Prepara i modelli delle riunioni prima di avviare la coda.".to_string());
         }

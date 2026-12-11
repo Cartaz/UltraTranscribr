@@ -207,14 +207,20 @@ impl AppController {
         Ok(())
     }
 
+    /// Transcription needs the full model as well as the speaker model.
     fn require_meeting_models(&self) -> Result<(), String> {
-        let status = self.refresh_meeting_models_status();
-        if status.transcription_model_missing {
-            return Err(format!(
-                "Scarica {} in Impostazioni prima di avviare la riunione.",
-                AsrModel::Full.label()
-            ));
+        if self
+            .refresh_meeting_models_status()
+            .transcription_model_missing
+        {
+            return Err(transcription_model_missing());
         }
+        self.require_speaker_models()
+    }
+
+    /// Recomputing the speakers transcribes nothing: only the speaker model is needed.
+    fn require_speaker_models(&self) -> Result<(), String> {
+        let status = self.refresh_meeting_models_status();
         if !status.ready {
             return Err(if status.error.is_empty() {
                 "Prepara i modelli delle riunioni prima di avviare la riunione.".to_string()
@@ -1035,7 +1041,7 @@ impl AppController {
         if !PINNED_SPEAKER_PIPELINES.contains(&pipeline) && legacy.join("community-1").is_dir() {
             return Ok(legacy.clone());
         }
-        self.require_meeting_models()?;
+        self.require_speaker_models()?;
         MeetingManifest::load(&self.project_root, &self.paths.meeting_models_dir)?
             .diarization_root()
             .ok_or_else(|| "Modello degli interlocutori non configurato.".to_string())
@@ -1264,6 +1270,13 @@ impl Diarization {
             configuration,
         })
     }
+}
+
+pub(super) fn transcription_model_missing() -> String {
+    format!(
+        "Scarica {} in Impostazioni prima di avviare la riunione.",
+        AsrModel::Full.label()
+    )
 }
 
 /// Sample index of the quietest 100 ms frame at or after `from` (the end of the piece if

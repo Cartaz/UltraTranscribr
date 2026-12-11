@@ -4,6 +4,7 @@
 //! The model and VAD are per-launch server options, so changing them restarts the pool.
 //! Closing the HTTP connection cancels a request inside the server.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,13 +142,36 @@ impl From<String> for AsrError {
     }
 }
 
+/// Leases waiting for a given model: they never keep the server from switching to it.
+type Wanting = Arc<Mutex<HashMap<PathBuf, usize>>>;
+
 /// Counts a subsystem using the server; the XPU workers never stop it under an active user.
-pub struct AsrUser(Arc<AtomicUsize>);
+pub struct AsrUser {
+    users: Arc<AtomicUsize>,
+    wants: Option<(Wanting, PathBuf)>,
+}
 
 impl Drop for AsrUser {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if let Some((wanting, model)) = &self.wants
+            && let Ok(mut wanting) = wanting.lock()
+            && let Some(count) = wanting.get_mut(model)
+        {
+            *count -= 1;
+            if *count == 0 {
+                wanting.remove(model);
+            }
+        }
+        self.users.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// When `stop_pool` may stop the server.
+enum StopWhen<'a> {
+    Always,
+    Unused,
+    /// Unless a lease other than those waiting for this model uses a live server.
+    SwitchingTo(&'a Path),
 }
 
 pub struct AsrBackend {
@@ -159,6 +183,7 @@ pub struct AsrBackend {
     reaping: Mutex<Vec<ServerInstance>>,
     lifecycle: tokio::sync::Mutex<()>,
     users: Arc<AtomicUsize>,
+    wanting: Wanting,
     http: reqwest::Client,
     /// Test seam: base URL answering `/inference` without a local process.
     external_url: Option<String>,
@@ -174,6 +199,7 @@ impl AsrBackend {
             reaping: Mutex::new(Vec::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             users: Arc::new(AtomicUsize::new(0)),
+            wanting: Arc::default(),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .no_proxy()
@@ -226,9 +252,29 @@ impl AsrBackend {
             .and_then(|p| p.as_ref().map(|p| p.model_path.clone()))
     }
 
+    /// A lease that takes whatever model is loaded.
     pub fn acquire_user(&self) -> AsrUser {
         self.users.fetch_add(1, Ordering::SeqCst);
-        AsrUser(Arc::clone(&self.users))
+        AsrUser {
+            users: Arc::clone(&self.users),
+            wants: None,
+        }
+    }
+
+    /// A lease that needs `model_path`: it does not hold the server against a switch to it.
+    pub fn acquire_user_for(&self, model_path: PathBuf) -> AsrUser {
+        if let Ok(mut wanting) = self.wanting.lock() {
+            *wanting.entry(model_path.clone()).or_default() += 1;
+        }
+        let mut user = self.acquire_user();
+        user.wants = Some((Arc::clone(&self.wanting), model_path));
+        user
+    }
+
+    fn users_wanting(&self, model_path: &Path) -> usize {
+        self.wanting
+            .lock()
+            .map_or(0, |w| w.get(model_path).copied().unwrap_or(0))
     }
 
     pub fn active_users(&self) -> usize {
@@ -246,7 +292,7 @@ impl AsrBackend {
     }
 
     /// Starts the pool, or restarts it when the model or the VAD mode differ. The caller holds
-    /// a lease: a restart under any other user is refused.
+    /// a lease for this model: a restart under any user of another model is refused.
     pub async fn ensure_running(
         &self,
         request: LaunchRequest,
@@ -257,17 +303,17 @@ impl AsrBackend {
         }
         let _lifecycle = self.lifecycle.lock().await;
         let vad = request.vad_model_path.is_some();
-        if self.is_running() {
-            if self.loaded_model().as_ref() == Some(&request.model_path)
-                && (request.preserve_running_mode || self.server_vad_enabled() == vad)
-            {
-                return Ok(());
-            }
-            if self.active_users() > 1 {
-                return Err(AsrError::InUse);
-            }
+        if self.is_running()
+            && self.loaded_model().as_ref() == Some(&request.model_path)
+            && (request.preserve_running_mode || self.server_vad_enabled() == vad)
+        {
+            return Ok(());
         }
-        self.stop()?;
+        // Checked and stopped under one lock: a lease taken meanwhile either blocks the switch
+        // or finds the server already gone.
+        if !self.stop_pool(StopWhen::SwitchingTo(&request.model_path))? {
+            return Err(AsrError::InUse);
+        }
         Ok(self.spawn_pool(&request, cancel).await?)
     }
 
@@ -404,23 +450,31 @@ impl AsrBackend {
 
     /// Stops and reaps the whole pool; fails if a process survives (the GPU is not free).
     pub fn stop(&self) -> Result<(), String> {
-        self.stop_pool(false).map(|_| ())
+        self.stop_pool(StopWhen::Always).map(|_| ())
     }
 
     /// Like `stop`, but `false` leaves the server to who is using it. An user acquired before
     /// looking at the server always finds it untouched.
     pub fn stop_unused(&self) -> Result<bool, String> {
-        self.stop_pool(true)
+        self.stop_pool(StopWhen::Unused)
     }
 
-    fn stop_pool(&self, only_unused: bool) -> Result<bool, String> {
+    fn stop_pool(&self, when: StopWhen<'_>) -> Result<bool, String> {
         if self.is_external() {
-            return Ok(!only_unused || self.active_users() == 0);
+            return Ok(!matches!(when, StopWhen::Unused) || self.active_users() == 0);
         }
         let mut reaping = self.reaping.lock().map_err(|_| "lock poisoned")?;
         {
             let mut pool = self.pool.lock().map_err(|_| "lock poisoned")?;
-            if only_unused && self.active_users() > 0 {
+            let blocked = match when {
+                StopWhen::Always => false,
+                StopWhen::Unused => self.active_users() > 0,
+                StopWhen::SwitchingTo(model) => {
+                    pool.as_mut().is_some_and(Pool::is_alive)
+                        && self.active_users() > self.users_wanting(model)
+                }
+            };
+            if blocked {
                 return Ok(false);
             }
             if let Some(pool) = pool.take() {
@@ -733,5 +787,26 @@ mod tests {
         drop(a);
         drop(b);
         assert_eq!(backend.active_users(), 0);
+    }
+
+    #[test]
+    fn only_leases_for_the_same_model_ignore_a_switch_to_it() {
+        let backend = AsrBackend::new(PathBuf::new(), std::env::temp_dir(), Settings::default());
+        let (full, nano) = (PathBuf::from("/m/full.gguf"), PathBuf::from("/m/nano.gguf"));
+        let live = backend.acquire_user_for(full.clone());
+        let file = backend.acquire_user_for(full.clone());
+        let dictation = backend.acquire_user();
+        assert_eq!(backend.users_wanting(&full), 2);
+        assert_eq!(backend.users_wanting(&nano), 0);
+        assert_eq!(backend.active_users(), 3);
+        drop((live, dictation));
+        assert_eq!(backend.users_wanting(&full), 1);
+        drop(file);
+        assert_eq!(backend.users_wanting(&full), 0);
+        assert!(backend.wanting.lock().unwrap().is_empty());
+        assert!(
+            backend.stop_pool(StopWhen::SwitchingTo(&nano)).unwrap(),
+            "no pool to keep"
+        );
     }
 }
