@@ -4,13 +4,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use tokio_util::sync::CancellationToken;
-use ut_core::constants::ProcessDefaults;
+use ut_core::constants::AsrModel;
 use ut_core::dictation_metrics::DictationMetricSample;
 
+use crate::asr::{find_asr_server, verify_sycl_binary};
+use crate::asr_models::AsrModelManager;
 use crate::paths::AppPaths;
-use crate::sycl_env::{ONEAPI_SETVARS, build_whisper_sycl_env};
-use crate::whisper::{find_whisper_server, verify_sycl_binary};
-use crate::whisper_models::WhisperModelManager;
+use crate::sycl_env::{ONEAPI_SETVARS, build_asr_sycl_env};
 use crate::xpu_worker::{clean_xpu_env, find_xpu_python};
 
 const LIBRARY_DIRS: [&str; 4] = [
@@ -42,15 +42,17 @@ pub fn run(paths: &AppPaths) -> bool {
     for tool in ["ffmpeg", "ffprobe"] {
         report(tool, version_of(tool));
     }
-    report("whisper-server SYCL", whisper_server(&root));
-    let models = WhisperModelManager::new(paths.models_dir.clone());
-    report(
-        "Modello Whisper",
-        models
-            .cached_model_path(ProcessDefaults::MODEL_SIZE)
-            .map(|p| p.display().to_string())
-            .ok_or_else(|| format!("{} non installato", ProcessDefaults::MODEL_SIZE)),
-    );
+    report("CrispASR SYCL", asr_server(&root));
+    let models = AsrModelManager::new(paths.models_dir.clone());
+    for model in AsrModel::ALL {
+        report(
+            model.label(),
+            models
+                .cached_model_path(model.id())
+                .map(|p| p.display().to_string())
+                .ok_or_else(|| "non installato".to_string()),
+        );
+    }
     report(
         "Modello VAD",
         models
@@ -76,33 +78,31 @@ pub fn dictation_report(path: &Path) -> Result<String, String> {
 }
 
 /// Checks only the native transcription server of the current installation.
-pub fn check_whisper() -> Result<String, String> {
-    whisper_server(&AppPaths::discover_project_root())
+pub fn check_asr() -> Result<String, String> {
+    asr_server(&AppPaths::discover_project_root())
 }
 
-/// Downloads the default Whisper model and the VAD model, when missing.
+/// Downloads both Cohere Transcribe 2 models and the VAD model, when missing.
 pub fn prepare_models(paths: &AppPaths) -> Result<(), String> {
-    let models = WhisperModelManager::new(paths.models_dir.clone());
+    let models = AsrModelManager::new(paths.models_dir.clone());
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
         .block_on(async {
-            let last = std::sync::atomic::AtomicU64::new(u64::MAX);
-            let asr = models
-                .download_model(
-                    ProcessDefaults::MODEL_SIZE,
-                    CancellationToken::new(),
-                    |done, total| {
+            for model in AsrModel::ALL {
+                let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+                let path = models
+                    .download_model(model.id(), CancellationToken::new(), |done, total| {
                         let percent = done * 100 / total.max(1);
                         if last.swap(percent, std::sync::atomic::Ordering::Relaxed) != percent {
-                            println!("{}: {percent}%", ProcessDefaults::MODEL_SIZE);
+                            println!("{}: {percent}%", model.label());
                         }
-                    },
-                )
-                .await?;
-            println!("Whisper: {}", asr.display());
+                    })
+                    .await?;
+                println!("{}: {}", model.label(), path.display());
+            }
             let vad = models.ensure_vad_model(CancellationToken::new()).await?;
             println!("VAD: {}", vad.display());
             Ok(())
@@ -110,10 +110,10 @@ pub fn prepare_models(paths: &AppPaths) -> Result<(), String> {
 }
 
 fn project_root(root: &Path) -> Result<String, String> {
-    if root.join("core/qwen_worker.py").is_file() {
+    if root.join("core/xpu_worker.py").is_file() {
         Ok(root.display().to_string())
     } else {
-        Err(format!("core/qwen_worker.py assente in {}", root.display()))
+        Err(format!("core/xpu_worker.py assente in {}", root.display()))
     }
 }
 
@@ -159,12 +159,12 @@ fn version_of(tool: &str) -> Result<String, String> {
     Ok(version.join(" "))
 }
 
-fn whisper_server(root: &Path) -> Result<String, String> {
-    let binary = find_whisper_server(root).ok_or_else(|| "non trovato".to_string())?;
+fn asr_server(root: &Path) -> Result<String, String> {
+    let binary = find_asr_server(root).ok_or_else(|| "non trovato".to_string())?;
     verify_sycl_binary(&binary, root)?;
     let probe = Command::new(&binary)
         .arg("--help")
-        .envs(build_whisper_sycl_env(root))
+        .envs(build_asr_sycl_env(root))
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("non avviabile: {e}"))?;

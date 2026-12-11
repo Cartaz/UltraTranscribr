@@ -12,6 +12,7 @@ use suite_dbus::tray::{SimpleTrayEvent, SimpleTrayHandle};
 use ut_core::languages::meeting_language;
 use ut_core::models::{RecordingInfo, TranscriptSession, TranscriptSessionSummary, session_title};
 use ut_core::settings::Settings;
+use ut_infra::asr_models::AsrModelInfo;
 use ut_infra::audio::AudioInventory;
 use ut_infra::controller::{
     AppController, DictationEvent, FileSnapshot, LiveSessionSnapshot, MeetingBatchJob,
@@ -20,15 +21,14 @@ use ut_infra::controller::{
 use ut_infra::history_store::RecoveryAudioEntry;
 use ut_infra::meeting_store::LoadedMeeting;
 use ut_infra::portal_dictation::{InjectorEvent, PortalHub, PortalShortcutEvent};
-use ut_infra::whisper_models::WhisperModelInfo;
-use ut_infra::xpu_worker::QwenModelsStatus;
+use ut_infra::xpu_worker::MeetingModelsStatus;
 
 #[cfg(feature = "capture")]
 use crate::capture::{Capture, CaptureMsg};
 use crate::dictation::DictationUi;
 use crate::review::{ReviewMsg, ReviewState};
 
-/// Meetings support fewer languages than Whisper: shown when the default is not one of them.
+/// Meetings need an explicit language: shown when the default is not one of them.
 const MEETING_FALLBACK_LANGUAGE: &str = "it";
 pub const MAX_MEETING_SOURCES: usize = 8;
 pub const HISTORY_LIMIT: usize = 500;
@@ -122,7 +122,7 @@ pub enum ConfirmAction {
     DeleteMeetingAudio(String),
     DeleteRecording(String),
     DeleteRecovery(PathBuf),
-    DeleteWhisperModel(String),
+    DeleteAsrModel(String),
     Quit,
 }
 
@@ -158,7 +158,7 @@ pub enum SettingChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingToggle {
     Vad,
-    Preload,
+    PreloadNano,
 }
 
 #[derive(Debug, Clone)]
@@ -243,8 +243,8 @@ pub enum Message {
     MeetingStarted(Result<(), String>),
     MeetingFinish,
     MeetingCancel,
-    QwenPrepare,
-    QwenCancel,
+    MeetingModelsPrepare,
+    MeetingModelsCancel,
     BatchCancelJob(String),
     BatchCancel,
     BatchClear,
@@ -494,7 +494,7 @@ pub struct AppState {
     pub meeting_runtime: MeetingRuntimeSnapshot,
     pub meeting_queue: Vec<MeetingBatchJob>,
     pub meetings: Vec<TranscriptSessionSummary>,
-    pub qwen: QwenModelsStatus,
+    pub meeting_models: MeetingModelsStatus,
     pub review: ReviewState,
     pub meeting_audio: Option<PathBuf>,
     pub meeting_load: MeetingLoad,
@@ -510,7 +510,7 @@ pub struct AppState {
     pub settings_inputs: SettingInputs,
     pub settings_dirty: bool,
     pub settings_saving: bool,
-    pub whisper_models: Vec<WhisperModelInfo>,
+    pub asr_models: Vec<AsrModelInfo>,
     pub model_operation: Option<ModelOperation>,
 
     pub log_text: String,

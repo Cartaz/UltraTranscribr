@@ -465,7 +465,7 @@ mod tests {
         let pcm: Vec<u8> = (0..48_000i32)
             .flat_map(|i| (((i % 200) * 100) as i16).to_le_bytes())
             .collect();
-        fs::write(&wav, crate::whisper::encode_pcm16_to_wav(&pcm, 48_000)).unwrap();
+        fs::write(&wav, crate::asr::encode_pcm16_to_wav(&pcm, 48_000)).unwrap();
         let out = dir.path().join("out.flac");
         normalize_media_to_flac(&wav, &out, &CancellationToken::new()).unwrap();
         let info = recording_info(&out).unwrap();

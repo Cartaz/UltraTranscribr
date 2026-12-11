@@ -95,7 +95,7 @@ impl AppController {
                 cancelled: false,
             });
         }
-        let status = self.refresh_qwen_status();
+        let status = self.refresh_meeting_models_status();
         if !status.ready {
             return Err("Prepara i modelli delle riunioni prima di avviare la coda.".to_string());
         }

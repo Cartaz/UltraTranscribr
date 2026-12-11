@@ -1,4 +1,4 @@
-//! Reconcile Whisper/Qwen word timing with Community-1 speaker diarization
+//! Reconcile the recognizer word timing with Community-1 speaker diarization
 //! matching `core/meeting_alignment.py` to the exact invariant.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

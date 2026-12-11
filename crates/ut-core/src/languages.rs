@@ -1,4 +1,4 @@
-//! Language table and display label formatters matching `ui/qml/Theme.qml`.
+//! Language table and display label formatters.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanguageOption {
@@ -413,8 +413,20 @@ pub const LANGUAGES: &[LanguageOption] = &[
     },
 ];
 
-pub const MEETING_LANGUAGE_CODES: &[&str] =
-    &["en", "it", "fr", "de", "es", "pt", "ru", "ja", "ko", "zh"];
+/// Languages a meeting can be transcribed in: those of Cohere Transcribe 2, chosen explicitly.
+pub const MEETING_LANGUAGE_CODES: &[&str] = &[
+    "it", "en", "fr", "de", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
+];
+
+/// Choices for Live, File and Dictation: the recognizer's languages plus automatic detection.
+/// The full table above still names the languages of older transcripts.
+pub fn transcription_languages() -> Vec<LanguageOption> {
+    LANGUAGES
+        .iter()
+        .copied()
+        .filter(|l| crate::settings::SUPPORTED_LANGUAGES.contains(&l.code))
+        .collect()
+}
 
 pub fn meeting_languages() -> Vec<LanguageOption> {
     LANGUAGES
@@ -452,6 +464,10 @@ pub fn language_name(code: &str) -> &str {
 }
 
 pub fn model_name(value: &str) -> &str {
+    if let Some(model) = crate::constants::AsrModel::from_id(value) {
+        return model.label();
+    }
+    // Transcripts made by the engines used before Cohere Transcribe 2.
     match value {
         "large-v3" => "Large v3",
         "large-v3-turbo" => "Large v3 Turbo",

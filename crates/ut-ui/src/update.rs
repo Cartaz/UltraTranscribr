@@ -75,13 +75,13 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
                 NavView::History | NavView::Meeting => {
                     state.refresh_archive();
                     if view == NavView::Meeting {
-                        state.qwen = state.controller.refresh_qwen_status();
+                        state.meeting_models = state.controller.refresh_meeting_models_status();
                     }
                 }
                 NavView::Logs => state.log_text = state.controller.log_buffer.format_all(),
                 NavView::Live => return Task::done(Message::RefreshSources),
                 NavView::Settings => {
-                    state.whisper_models = state.controller.list_whisper_models();
+                    state.asr_models = state.controller.list_asr_models();
                 }
                 NavView::File => {}
             }
@@ -356,14 +356,14 @@ fn handle(state: &mut AppState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::QwenPrepare => {
-            let result = state.controller.prepare_qwen_models();
+        Message::MeetingModelsPrepare => {
+            let result = state.controller.prepare_meeting_models();
             state.report(result);
-            state.qwen = state.controller.qwen_status();
+            state.meeting_models = state.controller.meeting_models_status();
             Task::none()
         }
-        Message::QwenCancel => {
-            state.controller.cancel_qwen_preparation();
+        Message::MeetingModelsCancel => {
+            state.controller.cancel_meeting_models_preparation();
             Task::none()
         }
         Message::BatchCancelJob(id) => {
@@ -734,10 +734,10 @@ fn tick(state: &mut AppState) -> Task<Message> {
     state.live_sessions = ctrl.live_sessions_snapshot();
     state.file = ctrl.file_snapshot();
     state.meeting_queue = ctrl.meeting_batch_snapshot();
-    state.qwen = ctrl.qwen_status();
+    state.meeting_models = ctrl.meeting_models_status();
     let operation = ctrl.model_operation();
     if operation.is_some() != state.model_operation.is_some() {
-        state.whisper_models = ctrl.list_whisper_models();
+        state.asr_models = ctrl.list_asr_models();
     }
     state.model_operation = operation;
     if state.view == NavView::Logs {
@@ -816,8 +816,8 @@ fn confirmed(state: &mut AppState, action: ConfirmAction) -> Task<Message> {
         ConfirmAction::DeleteRecovery(path) => {
             ctrl.delete_recovery(&path).map(|()| "Audio eliminato.")
         }
-        ConfirmAction::DeleteWhisperModel(model) => ctrl.delete_whisper_model(&model).map(|_| {
-            state.whisper_models = ctrl.list_whisper_models();
+        ConfirmAction::DeleteAsrModel(model) => ctrl.delete_asr_model(&model).map(|_| {
+            state.asr_models = ctrl.list_asr_models();
             "Modello eliminato dal disco."
         }),
         ConfirmAction::Quit => return shut_down(state),
@@ -1151,7 +1151,7 @@ fn settings(state: &mut AppState, message: SettingsMsg) -> Task<Message> {
         }
         SettingsMsg::Toggle(field, value) => match field {
             SettingToggle::Vad => state.settings_draft.vad_filter = value,
-            SettingToggle::Preload => state.settings_draft.preload_model = value,
+            SettingToggle::PreloadNano => state.settings_draft.preload_nano = value,
         },
         SettingsMsg::Save => {
             let mut draft = state.settings_draft.clone();
@@ -1181,7 +1181,7 @@ fn settings(state: &mut AppState, message: SettingsMsg) -> Task<Message> {
             return Task::none();
         }
         SettingsMsg::RefreshModels => {
-            state.whisper_models = state.controller.list_whisper_models();
+            state.asr_models = state.controller.list_asr_models();
             return Task::none();
         }
         SettingsMsg::DownloadModel(model) => {
@@ -1214,7 +1214,7 @@ fn settings_saved(state: &mut AppState, old: &Settings, new: Settings) {
     state.settings_inputs.load(&new);
     state.settings_draft = new;
     state.settings_dirty = false;
-    state.whisper_models = ctrl.list_whisper_models();
+    state.asr_models = ctrl.list_asr_models();
     state.notify_done("Impostazioni salvate.");
 }
 

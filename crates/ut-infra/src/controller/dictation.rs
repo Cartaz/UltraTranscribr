@@ -8,17 +8,17 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use ut_core::audio_math::{pcm_f32_to_i16_le, rms_f32};
-use ut_core::constants::{DictationDefaults, ProcessDefaults};
+use ut_core::constants::{AsrModel, DictationDefaults, ProcessDefaults};
 use ut_core::dictation_metrics::DictationMetricsTracker;
 use ut_core::dictation_stability::{StablePrefixCommitter, StablePrefixUpdate};
 use ut_core::inference_scheduler::InferencePriority;
 use ut_core::settings::Settings;
 
-use super::live::{CAPTURE_RATE, tail_chars};
+use super::live::CAPTURE_RATE;
 use super::{AppController, locked};
+use crate::asr::{TranscribeRequest, encode_pcm16_to_wav};
 use crate::audio::PulseCaptureHandle;
 use crate::buffer_manager::BufferManager;
-use crate::whisper::{TranscribeRequest, encode_pcm16_to_wav};
 
 const RATE: usize = ProcessDefaults::SAMPLE_RATE as usize;
 const WINDOW: usize = samples(DictationDefaults::WINDOW_MS);
@@ -244,16 +244,15 @@ impl AppController {
     async fn dictate(self: &Arc<Self>, session: &Arc<DictationSession>) -> Result<(), String> {
         let cfg = &session.settings;
         // Taken before looking at the server: nobody stops it while the microphone opens.
-        let _user = self.whisper.acquire_user();
+        let _user = self.asr.acquire_user();
         // A download takes minutes: what is said meanwhile would be typed long after.
-        let missing_model = self
-            .whisper_models
-            .cached_model_path(&cfg.model_size)
-            .is_none()
-            || (cfg.vad_filter && self.whisper_models.cached_vad_path().is_none());
-        if missing_model && !self.whisper.is_external() && !self.whisper.is_running() {
+        let missing_model = AsrModel::ALL
+            .iter()
+            .all(|m| self.asr_models.cached_model_path(m.id()).is_none())
+            || (cfg.vad_filter && self.asr_models.cached_vad_path().is_none());
+        if missing_model && !self.asr.is_external() && !self.asr.is_running() {
             let prepared = self
-                .ensure_backend(cfg, cfg.vad_filter, true, false, &session.stopping)
+                .ensure_backend(None, cfg.vad_filter, true, false, &session.stopping)
                 .await;
             if session.stopping.is_cancelled() {
                 return Ok(());
@@ -274,7 +273,7 @@ impl AppController {
         // A running server is used as it is (restarting it would hit a Live session), and a
         // warm-up would only delay the first real request.
         let cancel = session.abort.child_token();
-        let engine = self.ensure_backend(cfg, cfg.vad_filter, true, false, &cancel);
+        let engine = self.ensure_backend(None, cfg.vad_filter, true, false, &cancel);
         if wait_engine(session, &cancel, engine).await?.is_none() {
             return Ok(());
         }
@@ -389,17 +388,12 @@ impl AppController {
         }
         let mut pcm = Vec::with_capacity(window.audio.len() * 2);
         pcm_f32_to_i16_le(&window.audio, &mut pcm);
-        let prompt = tail_chars(
-            &window.committer.context_text(),
-            DictationDefaults::PROMPT_CHARS,
-        );
         let reply = self
-            .whisper
+            .asr
             .transcribe(
                 TranscribeRequest {
                     wav: encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE),
                     language: &session.settings.language,
-                    prompt: (!prompt.is_empty()).then_some(prompt.as_str()),
                     verbose: true,
                     priority: InferencePriority::Interactive,
                     timeout: Duration::from_secs_f64(DictationDefaults::REQUEST_TIMEOUT_S),
@@ -544,7 +538,7 @@ impl DictationWindow {
         updates
     }
 
-    /// Commits the window up to a Whisper segment boundary (which falls between words) and keeps
+    /// Commits the window up to a segment boundary (which falls between words) and keeps
     /// the rest as the beginning of the next segment.
     fn close_segment(&mut self, text: &str, segments: &[Value]) -> Option<StablePrefixUpdate> {
         let timed: Vec<(usize, &str)> = segments

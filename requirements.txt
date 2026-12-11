@@ -1,7 +1,7 @@
 # Minimal Python dependencies for the isolated ephemeral XPU worker
-# (core/qwen_worker.py: Qwen3-ASR, Community-1 diarization, HTDemucs).
-# The desktop UI, PulseAudio/PipeWire audio, Wayland dictation, and SYCL
-# whisper-server orchestration are 100% native Rust.
+# (core/xpu_worker.py: Community-1 diarization, HTDemucs).
+# The desktop UI, PulseAudio/PipeWire audio, Wayland dictation and the SYCL
+# CrispASR speech recognition server (Cohere Transcribe 2) are native.
 numpy>=1.26.0
 soundfile>=0.12.1
 huggingface-hub>=0.23.0

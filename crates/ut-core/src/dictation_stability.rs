@@ -1,4 +1,4 @@
-//! Stable-prefix commit logic for streaming Whisper dictation hypotheses
+//! Stable-prefix commit logic for streaming dictation hypotheses
 //! matching `core/dictation_stability.py`.
 
 use crate::text_dedup::deduplicate_text;

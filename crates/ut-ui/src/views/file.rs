@@ -3,7 +3,7 @@
 use iced::widget::{Column, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Font, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, styles};
-use ut_core::languages::{LANGUAGES, language_name, model_name, status_name};
+use ut_core::languages::{language_name, model_name, status_name, transcription_languages};
 use ut_infra::controller::FileJob;
 
 use crate::state::{AppState, ChoiceItem, Message};
@@ -27,7 +27,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         format!("{} file selezionati", state.file_paths.len())
     };
 
-    let lang_options: Vec<ChoiceItem> = LANGUAGES
+    let lang_options: Vec<ChoiceItem> = transcription_languages()
         .iter()
         .map(|l| ChoiceItem::new(l.code, l.label))
         .collect();

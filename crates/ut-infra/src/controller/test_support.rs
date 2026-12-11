@@ -10,8 +10,8 @@ use tokio::net::TcpListener;
 use ut_core::settings::Settings;
 
 use super::AppController;
+use crate::asr::AsrBackend;
 use crate::paths::AppPaths;
-use crate::whisper::WhisperBackend;
 
 pub struct Fixture {
     pub ctrl: Arc<AppController>,
@@ -64,7 +64,7 @@ pub async fn fixture(replies: Vec<Option<Value>>) -> Fixture {
         dir.path().join("data"),
         dir.path().join("cache"),
     );
-    let backend = WhisperBackend::external(url, Settings::default()).unwrap();
+    let backend = AsrBackend::external(url, Settings::default()).unwrap();
     let ctrl = AppController::with_backend(paths, dir.path().to_path_buf(), backend);
     Fixture {
         ctrl,

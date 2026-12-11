@@ -110,7 +110,7 @@ fn run_command(args: &[String], paths: &AppPaths) -> Option<i32> {
     let result = match args.first()?.as_str() {
         "--check" if ut_infra::self_check::run(paths) => Ok(()),
         "--check" => Err("Verifica non superata".to_string()),
-        "--check-whisper" => ut_infra::self_check::check_whisper().map(|path| println!("{path}")),
+        "--check-asr" => ut_infra::self_check::check_asr().map(|path| println!("{path}")),
         "--prepare-models" => ut_infra::self_check::prepare_models(paths),
         "--dictation-report" => {
             let path = args
@@ -247,7 +247,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
             PortalHub::connect(controller.portal_state_store.restore_token(), portal_tx),
             Message::PortalReady,
         ));
-        tasks.push(Task::future(Arc::clone(&controller).preload_backend()).discard());
+        tasks.push(Task::future(Arc::clone(&controller).keep_nano_ready()).discard());
     }
 
     let mut settings_inputs = SettingInputs::default();
@@ -286,7 +286,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         meeting_runtime: Default::default(),
         meeting_queue: Vec::new(),
         meetings: Vec::new(),
-        qwen: controller.qwen_status(),
+        meeting_models: controller.meeting_models_status(),
         review: ReviewState::default(),
         meeting_audio: None,
         meeting_load: Default::default(),
@@ -300,7 +300,7 @@ fn boot(launch: Launch) -> (AppState, Task<Message>) {
         settings_inputs,
         settings_dirty: false,
         settings_saving: false,
-        whisper_models: controller.list_whisper_models(),
+        asr_models: controller.list_asr_models(),
         model_operation: None,
         log_text: controller.log_buffer.format_all(),
         log_auto_scroll: true,

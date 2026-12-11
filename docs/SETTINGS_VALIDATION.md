@@ -1,26 +1,25 @@
 # Impostazioni: salvataggio e applicazione
 
-Le impostazioni globali vengono salvate con **Salva impostazioni**. Finché ci sono modifiche non salvate, l'interfaccia le segnala e impedisce di avviare un nuovo lavoro usando valori diversi da quelli mostrati. Il modello Whisper viene selezionato e salvato immediatamente; le altre modifiche pendenti restano da salvare.
+Le impostazioni globali vengono salvate con **Salva impostazioni**. Finché ci sono modifiche non salvate, l'interfaccia le segnala e impedisce di avviare un nuovo lavoro usando valori diversi da quelli mostrati. I modelli non si scelgono: Nano serve la Dettatura e il 2B Live, File e Riunioni.
 
 Live, File e Riunione hanno una lingua propria per i nuovi lavori. All'apertura seguono il valore globale salvato; una scelta esplicita rimane valida durante notifiche, aggiornamenti e salvataggi della geometria. **Predefinita** ripristina il collegamento al valore globale. La coda conserva la lingua scelta quando si accoda il lavoro; una modifica successiva del predefinito non riscrive i lavori già configurati. La lingua mostrata per un File attivo è quella del lavoro in esecuzione.
 
-I codici vengono normalizzati prima dell'inferenza: ` IT ` e `it-IT` diventano `it`, `en-US` diventa `en`. I codici sconosciuti vengono rifiutati. Whisper supporta anche `auto`; il percorso Qwen delle riunioni richiede una delle lingue esplicitamente supportate e non usa l'allineatore CTC inglese su testo italiano.
+I codici vengono normalizzati prima dell'inferenza: ` IT ` e `it-IT` diventano `it`, `en-US` diventa `en`. Sono ammesse le 14 lingue di Cohere Transcribe 2 (`it`, `en`, `fr`, `de`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`, `vi`, `ar`); gli altri codici vengono rifiutati. Live, File e Dettatura accettano anche `auto`, le Riunioni richiedono una lingua esplicita.
 
-Il salvataggio della geometria e le modifiche esplicite sono serializzati. I valori in memoria e gli eventi della UI cambiano solo dopo la scrittura riuscita. Quando occorre riconfigurare Whisper, l'operazione esclude precaricamento e caricamento del modello; un errore di scrittura ripristina il profilo precedente. La scorciatoia della dettatura non può avviarsi durante questa transizione.
+Il salvataggio della geometria e le modifiche esplicite sono serializzati. I valori in memoria e gli eventi della UI cambiano solo dopo la scrittura riuscita. Quando occorre riconfigurare il motore di trascrizione, l'operazione esclude il caricamento del modello; un errore di scrittura ripristina il profilo precedente. La scorciatoia della dettatura non può avviarsi durante questa transizione.
 
 ## Inventario dei 28 campi persistenti
 
 | Campo | Modifica | Applicazione |
 |---|---|---|
 | `language` | Lingua predefinita; scelta distinta in ogni modalità | Lingua effettiva inviata al motore e salvata nella cronologia del nuovo lavoro |
-| `model_size` | Selezione globale immediata | Modello Whisper dei nuovi Live/File; Qwen conserva il proprio modello delle riunioni |
 | `audio_source` | Predefinita Live | Selezione iniziale del nuovo Live; le Riunioni hanno sorgenti proprie |
-| `vad_filter` | Interruttore globale | VAD del server Whisper; la modalità musica lo disabilita per quel lavoro; Qwen mantiene la propria configurazione |
-| `beam_size` | Intero 1–64 | Avvio e richieste di Whisper |
-| `vad_min_silence_ms` | Intero 0–10000 | Argomento di avvio del VAD di Whisper |
-| `server_port` | Intero 1–65535, compatibile con le istanze | Porta reale al caricamento successivo di Whisper |
-| `backend_instances` | Intero 1–4 | Numero di istanze del pool Whisper, con porte consecutive |
-| `preload_model` | Interruttore globale | All'apertura: precarica il modello selezionato se già installato |
+| `vad_filter` | Interruttore globale | VAD del server CrispASR; la modalità musica lo disabilita per quel lavoro; le Riunioni lo usano sempre |
+| `beam_size` | Intero 1–64 | Avvio e richieste di CrispASR |
+| `vad_min_silence_ms` | Intero 0–10000 | Argomento di avvio del VAD di CrispASR |
+| `server_port` | Intero 1–65535, compatibile con le istanze | Porta reale al caricamento successivo del motore |
+| `backend_instances` | Intero 1–4 | Numero di istanze del pool CrispASR, con porte consecutive |
+| `preload_nano` | Interruttore globale (predefinito attivo) | Carica Nano all'apertura e dopo Live, File e Riunioni, se già installato; il vecchio `preload_model` non viene migrato |
 | `channels` | Non più editabile | Campo di compatibilità: la cattura è sempre convertita in mono |
 | `chunk_ms` | Intero 100–10000 | Dimensione dei blocchi della cattura audio |
 | `buffer_warn_threshold` | Intero positivo | Soglia del buffer delle nuove sessioni |
@@ -45,6 +44,6 @@ I cinque campi fissi sono in sola lettura e valori diversi vengono rifiutati dal
 
 ## Verifiche
 
-I test automatici coprono valori non validi, salvataggio e rilettura, campi corrotti ripristinati singolarmente, configurazione del pool Whisper e conservazione su file temporanei. Tutti i test usano percorsi isolati per proteggere impostazioni e cronologia personali.
+I test automatici coprono valori non validi, salvataggio e rilettura, campi corrotti ripristinati singolarmente, configurazione del pool CrispASR e conservazione su file temporanei. Tutti i test usano percorsi isolati per proteggere impostazioni e cronologia personali.
 
-Le prove con GPU verificano la lingua nelle richieste effettive di Whisper, gli argomenti del suo processo e la provenienza del lavoro Qwen, con audio italiano già disponibile. Queste prove non misurano l'accuratezza su un nuovo corpus e non sostituiscono il collaudo di ogni periferica fisica o dei permessi interattivi del desktop.
+Le prove con GPU verificano la lingua nelle richieste effettive a CrispASR, gli argomenti del suo processo e la provenienza delle riunioni, con audio italiano già disponibile. Queste prove non misurano l'accuratezza su un nuovo corpus e non sostituiscono il collaudo di ogni periferica fisica o dei permessi interattivi del desktop.

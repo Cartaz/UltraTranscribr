@@ -50,7 +50,7 @@ Python:
 Rust:
 GPU Intel:
 Driver/Compute Runtime:
-whisper.cpp commit:
+CrispASR commit:
 Modello principale:
 Microfono:
 Output audio:
@@ -152,7 +152,7 @@ chmod +x install.sh
 - nessun crash;
 - `.venv` valida;
 - dipendenze Python presenti;
-- `whisper-server` disponibile;
+- `crispasr` disponibile;
 - librerie SYCL presenti;
 - modello predefinito e VAD disponibili;
 - launcher desktop creato;
@@ -238,7 +238,7 @@ ultratranscribr --check | grep Dettatura
 
 - processo resta vivo;
 - icona tray resta disponibile;
-- nessun `whisper-server` viene terminato solo per la chiusura della finestra.
+- nessun server `crispasr` viene terminato solo per la chiusura della finestra.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -257,13 +257,13 @@ ultratranscribr --check | grep Dettatura
 **Atteso**
 
 - processo UltraTranscribr termina;
-- nessun processo `whisper-server` posseduto resta orfano;
+- nessun processo `crispasr` posseduto resta orfano;
 - nessun routing/null sink temporaneo posseduto resta attivo.
 
 Controlli suggeriti:
 
 ```fish
-pgrep -af whisper-server
+pgrep -af crispasr
 pactl list short sinks
 ```
 
@@ -769,7 +769,7 @@ Eseguire solo con RAM/VRAM sufficiente.
 
 ## SYS-242 — Stop File durante Dictation — P0
 
-**Atteso**: il shared `whisper-server` non viene terminato; Dictation resta funzionante.
+**Atteso**: il server `crispasr` condiviso non viene terminato; Dictation resta funzionante.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -907,7 +907,7 @@ Usare almeno due speaker distinguibili.
 
 ## SYS-408 — Correzione manuale transcript — P0
 
-**Atteso**: testo revisionato cambia; raw Whisper originale resta preservato.
+**Atteso**: testo revisionato cambia; testo grezzo originale del riconoscitore resta preservato.
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
@@ -1013,7 +1013,7 @@ I test di terminazione forzata possono lasciare dati parziali intenzionalmente. 
 
 **Esito**: [ ] PASS [ ] FAIL [ ] SKIP
 
-## SYS-602 — whisper-server termina inaspettatamente — P0
+## SYS-602 — il server crispasr termina inaspettatamente — P0
 
 **Atteso**: errore comprensibile; GUI resta viva; possibile recovery/riavvio del workflow secondo policy.
 

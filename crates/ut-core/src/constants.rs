@@ -20,7 +20,6 @@ impl ProcessDefaults {
     pub const CHANNELS: u16 = 1;
     pub const CHUNK_MS: u32 = 3_000;
     pub const DTYPE: &'static str = "float32";
-    pub const MODEL_SIZE: &'static str = "large-v3";
     pub const LANGUAGE: &'static str = "en";
     pub const BEAM_SIZE: u32 = 1;
     pub const VAD_FILTER: bool = true;
@@ -50,7 +49,6 @@ impl DictationDefaults {
     pub const WINDOW_HARD_CAP_MS: u32 = 29_000;
     pub const MIN_AUDIO_MS: u32 = 1_000;
     pub const REQUEST_TIMEOUT_S: f64 = 60.0;
-    pub const PROMPT_CHARS: usize = 500;
     pub const SCHEDULER_AGING_S: f64 = 30.0;
     pub const RELEASE_SETTLE_MS: u64 = 150;
     pub const CLIPBOARD_SETTLE_MS: u64 = 80;
@@ -74,10 +72,42 @@ impl SyclDefaults {
     pub const VAD_THRESHOLD: f32 = 0.5;
 }
 
-pub struct WhisperServerDefaults;
+pub struct AsrServerDefaults;
 
-impl WhisperServerDefaults {
-    pub const SERVER_BINARY_NAME: &'static str = "whisper-server";
+impl AsrServerDefaults {
+    /// The CrispASR command-line program, run with `--server`.
+    pub const SERVER_BINARY_NAME: &'static str = "crispasr";
+}
+
+/// The two Cohere Transcribe 2 models: Nano stays ready for Dictation, the full
+/// model transcribes Live, File and Meetings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsrModel {
+    Nano,
+    Full,
+}
+
+impl AsrModel {
+    pub const ALL: [Self; 2] = [Self::Nano, Self::Full];
+
+    /// Stable identifier, recorded in the history of every transcript.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Nano => "cohere-transcribe-2-nano",
+            Self::Full => "cohere-transcribe-2",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nano => "Cohere Transcribe 2 Nano",
+            Self::Full => "Cohere Transcribe 2",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
 }
 
 pub struct UiConstraints;

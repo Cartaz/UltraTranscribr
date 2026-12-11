@@ -1,4 +1,4 @@
-"""Pinned local assets for the Qwen meeting pipeline."""
+"""Pinned local assets of the meeting diarization (Community-1)."""
 
 from __future__ import annotations
 
@@ -12,49 +12,43 @@ from threading import Event
 from config.constants import MEETING_MODELS_DIR
 
 
-class QwenPipelineCancelled(RuntimeError):
+class MeetingPipelineCancelled(RuntimeError):
     """The optional pipeline was cancelled by its owning meeting job."""
 
 
-class QwenModelManager:
+class MeetingModelManager:
     def __init__(self, root: Path | None = None, *, manifest_path: Path | None = None):
         # Historic directory name, kept so already downloaded models stay valid.
         self.root = root or MEETING_MODELS_DIR
         manifest_path = (
             manifest_path
-            or Path(__file__).resolve().parents[1] / "config" / "qwen-models.json"
+            or Path(__file__).resolve().parents[1] / "config" / "meeting-models.json"
         )
         self.manifest = json.loads(manifest_path.read_text())
         self.models = {item["name"]: item for item in self.manifest["models"]}
 
     def path(self, name: str) -> Path:
         if name not in self.models:
-            raise ValueError("Unknown Qwen meeting model")
+            raise ValueError("Unknown meeting model")
         return self.root / self.models[name].get("directory", name)
 
     def dependencies(self) -> dict[str, str]:
         """Inspect package versions without loading a model or touching the GPU."""
         versions = {}
-        for package in ("torch", "transformers", "accelerate", "soundfile", "pyannote.audio"):
+        for package in ("torch", "soundfile", "pyannote.audio"):
             try:
                 versions[package] = importlib.metadata.version(package)
             except importlib.metadata.PackageNotFoundError as exc:
                 raise RuntimeError(
                     "I componenti delle riunioni non sono disponibili in questa installazione. Aggiorna il programma."
                 ) from exc
-        if versions["transformers"] != self.manifest["transformers_version"]:
-            raise RuntimeError(
-                "Aggiorna i componenti del programma per attivare il motore riunioni."
-            )
-        if versions["accelerate"] != self.manifest["accelerate_version"]:
-            raise RuntimeError("Aggiorna i componenti del motore riunioni per caricare il modello sulla GPU.")
         if "+xpu" not in versions["torch"]:
             raise RuntimeError(
-                "Il motore riunioni richiede il runtime Intel XPU dell'app."
+                "Il riconoscimento delle voci richiede il runtime Intel XPU dell'app."
             )
         if versions["pyannote.audio"] != self.manifest["pyannote_version"]:
             raise RuntimeError(
-                "Il motore riunioni richiede la versione verificata del componente voci."
+                "Il riconoscimento delle voci richiede la versione verificata del componente voci."
             )
         return versions
 
@@ -90,24 +84,24 @@ class QwenModelManager:
         for name, model in selected.items():
             for item in model["files"]:
                 if cancel and cancel.is_set():
-                    raise QwenPipelineCancelled()
+                    raise MeetingPipelineCancelled()
                 path = self.path(name) / item["name"]
                 digest = hashlib.sha256()
                 try:
                     with path.open("rb") as stream:
                         while block := stream.read(2 * 1024 * 1024):
                             if cancel and cancel.is_set():
-                                raise QwenPipelineCancelled()
+                                raise MeetingPipelineCancelled()
                             digest.update(block)
                             processed += len(block)
                             if progress:
                                 progress(min(100, int(100 * processed / max(total, 1))))
                 except FileNotFoundError as exc:
-                    raise RuntimeError("Mancano modelli del motore riunioni.") from exc
+                    raise RuntimeError("Manca il modello delle voci delle riunioni.") from exc
                 actual = digest.hexdigest()
                 if actual != item["sha256"] or path.stat().st_size != item["bytes"]:
                     raise RuntimeError(
-                        "Un modello del motore riunioni è incompleto o diverso dalla versione verificata."
+                        "Il modello delle voci delle riunioni è incompleto o diverso dalla versione verificata."
                     )
                 hashes[f"{name}/{item['name']}"] = actual
         return hashes
@@ -129,7 +123,7 @@ class QwenModelManager:
         ]
         for index, (name, model, item) in enumerate(files):
             if cancel.is_set():
-                raise QwenPipelineCancelled()
+                raise MeetingPipelineCancelled()
             path = self.path(name) / item["name"]
             valid = False
             if path.is_file() and path.stat().st_size == item["bytes"]:

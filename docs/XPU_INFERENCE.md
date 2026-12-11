@@ -4,7 +4,7 @@ UltraTranscribr usa `core/torch_xpu.py` come unico proprietario del device PyTor
 
 ## Componenti
 
-- Whisper continua a usare `whisper.cpp` compilato con GGML SYCL.
+- La trascrizione (Cohere Transcribe 2) usa il server CrispASR compilato con GGML SYCL, fuori da PyTorch.
 - Riunione usa pyannote Community-1 sul device restituito dal runtime XPU.
 - Modalità Musica usa `demucs-infer`/HTDemucs sullo stesso device XPU.
 

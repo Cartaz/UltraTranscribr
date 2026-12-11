@@ -123,9 +123,14 @@ fn store_samples(ctrl: &AppController) -> Result<(String, String), String> {
     )?;
     history.save_derived_output(&file, "clean", "Una trascrizione di prova corretta.")?;
 
-    let meeting =
-        ctrl.meetings
-            .create("Qwen3-ASR-1.7B", "it", "file", "riunione.wav", "file", 2)?;
+    let meeting = ctrl.meetings.create(
+        "cohere-transcribe-2",
+        "it",
+        "file",
+        "riunione.wav",
+        "file",
+        2,
+    )?;
     history.set_name(&meeting, "Riunione di prova")?;
     history.append_text(
         &meeting,

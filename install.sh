@@ -6,11 +6,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${ULTRATRANSCRIBR_INSTALL_DIR:-$HOME/Programmi/UltraTranscribr}"
 VENV="$INSTALL_DIR/.venv"
 CACHE="$ROOT/.cache"
-WCPP="$CACHE/whisper.cpp"
-# Revisione whisper.cpp validata su Arc (SYCL, oneAPI 2026.0) con la patch dei
-# tempi VAD. Aggiornarla solo dopo il collaudo Live/File sull'hardware.
-WHISPER_DEFAULT_REF="284029c07012d2000941a08d38a31ffb71f4734e"
-WHISPER_REF="${ULTRATRANSCRIBR_WHISPER_REF:-$WHISPER_DEFAULT_REF}"
+CRISPASR_DIR="$CACHE/CrispASR"
+# CrispASR (motore ggml con Cohere Transcribe 2) validato su Arc (SYCL, oneAPI 2026.0).
+# Aggiornarlo solo dopo il collaudo di Dettatura, Live, File e Riunioni sull'hardware.
+CRISPASR_DEFAULT_REF="54f973f9df62128a8363cc9e386e20f76be90320"
+CRISPASR_REF="${ULTRATRANSCRIBR_CRISPASR_REF:-$CRISPASR_DEFAULT_REF}"
 ONEAPI="/opt/intel/oneapi"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 BIN_DIR="${ULTRATRANSCRIBR_BIN_DIR:-$HOME/.local/bin}"
@@ -18,17 +18,15 @@ INSTALLED_BIN="$INSTALL_DIR/ultratranscribr"
 BIN_SYMLINK="$BIN_DIR/ultratranscribr"
 RUST_ONLY="${ULTRATRANSCRIBR_RUST_ONLY:-0}"
 REQ_MARKER="$VENV/.ultratranscribr-requirements.sha256"
-BUILD_MARKER="$VENV/.ultratranscribr-whisper-build.sha256"
-WHISPER_REVISION_MARKER="$VENV/.ultratranscribr-whisper-revision"
+BUILD_MARKER="$VENV/.ultratranscribr-crispasr-build.sha256"
+CRISPASR_REVISION_MARKER="$VENV/.ultratranscribr-crispasr-revision"
 FORCE_REBUILD="${ULTRATRANSCRIBR_FORCE_REBUILD:-0}"
-# ULTRATRANSCRIBR_ENGLISH is the old name of the same switch.
-INSTALL_QWEN="${ULTRATRANSCRIBR_QWEN:-${ULTRATRANSCRIBR_ENGLISH:-1}}"
 TORCH_VERSION="2.9.1"
 TORCHAUDIO_VERSION="2.9.1"
 TORCHCODEC_VERSION="0.9.1"
 PYTORCH_XPU_INDEX="https://download.pytorch.org/whl/xpu"
 PYTORCH_CPU_INDEX="https://download.pytorch.org/whl/cpu"
-WHISPER_REVISION=""
+CRISPASR_REVISION=""
 
 log() { printf '[UltraTranscribr] %s\n' "$*"; }
 die() { printf 'ERRORE: %s\n' "$*" >&2; exit 1; }
@@ -79,10 +77,8 @@ requirements_imports_ok() {
 requirements_key() {
   {
     "$VENV/bin/python" --version 2>&1
-    printf '%s\n' "$TORCH_VERSION" "$TORCHAUDIO_VERSION" "$TORCHCODEC_VERSION" \
-      "qwen=$INSTALL_QWEN"
-    sha256sum "$ROOT/requirements.txt" "$ROOT/requirements-xpu.txt" \
-      "$ROOT/requirements-qwen.txt"
+    printf '%s\n' "$TORCH_VERSION" "$TORCHAUDIO_VERSION" "$TORCHCODEC_VERSION"
+    sha256sum "$ROOT/requirements.txt" "$ROOT/requirements-xpu.txt"
   } | sha256sum | awk '{print $1}'
 }
 
@@ -90,8 +86,7 @@ build_key() {
   local revision="$1"
   {
     printf '%s\n' "$revision"
-    sha256sum "$ROOT/patches/whisper-vad-word-timestamps.patch"
-    printf '%s\n' 'GGML_SYCL=ON|GGML_SYCL_F16=ON|Release|icx|icpx|whisper-server'
+    printf '%s\n' 'GGML_SYCL=ON|GGML_SYCL_F16=ON|Release|icx|icpx|crispasr-cli'
     icx --version | head -1
     icpx --version | head -1
     cmake --version | head -1
@@ -109,17 +104,10 @@ write_torch_constraints() {
     "torchcodec==$TORCHCODEC_VERSION" > "$TORCH_CONSTRAINTS"
 }
 
-install_qwen_dependencies() {
-  [[ "$INSTALL_QWEN" == "1" ]] || return 0
-  log "Preparazione componenti per il motore delle riunioni..."
-  "$VENV/bin/pip" install -c "$TORCH_CONSTRAINTS" -r "$ROOT/requirements-qwen.txt"
-}
-
-qwen_dependencies_ok() {
-  [[ "$INSTALL_QWEN" == "1" ]] || return 0
+meeting_dependencies_ok() {
   # Checks the installed versions without loading weights or touching the GPU.
   (cd "$ROOT" && "$VENV/bin/python" -c \
-    'from core.qwen_models import QwenModelManager; QwenModelManager().dependencies()')
+    'from core.meeting_models import MeetingModelManager; MeetingModelManager().dependencies()')
 }
 
 install_python_dependencies() {
@@ -128,7 +116,7 @@ install_python_dependencies() {
   if [[ -f "$REQ_MARKER" ]] \
      && [[ "$(cat "$REQ_MARKER")" == "$key" ]] \
      && requirements_imports_ok \
-     && qwen_dependencies_ok >/dev/null 2>&1; then
+     && meeting_dependencies_ok >/dev/null 2>&1; then
     log "Dipendenze Python/XPU invariate: salto pip install."
     return
   fi
@@ -151,91 +139,92 @@ install_python_dependencies() {
   write_torch_constraints
   "$VENV/bin/pip" install -c "$TORCH_CONSTRAINTS" -r "$ROOT/requirements-xpu.txt"
 
-  install_qwen_dependencies
-
   requirements_imports_ok verbose \
     || die "Verifica dipendenze PyTorch XPU/pyannote/Demucs fallita"
-  qwen_dependencies_ok || die "Verifica componenti riunioni fallita"
+  meeting_dependencies_ok || die "Verifica componenti riunioni fallita"
   key="$(requirements_key)"
   printf '%s\n' "$key" > "$REQ_MARKER"
 }
 
-# The application builds the isolated oneAPI environment of whisper-server.
+# The application builds the isolated oneAPI environment of the CrispASR server.
 run_app_command() {
   env -u LD_LIBRARY_PATH ULTRATRANSCRIBR_ROOT="$INSTALL_DIR" "$INSTALLED_BIN" "$@"
 }
 
-verify_installed_whisper() {
-  run_app_command --check-whisper
+verify_installed_asr() {
+  run_app_command --check-asr
 }
 
-remove_legacy_parakeet_runtime() {
+# Earlier engines: whisper.cpp (Whisper) and parakeet. Their models stay in the cache.
+remove_legacy_runtimes() {
   rm -f \
+    "$VENV/bin/whisper-server" \
     "$VENV/bin/parakeet-cli" \
     "$VENV/bin/parakeet-quantize" \
+    "$VENV/lib"/libwhisper.so* \
     "$VENV/lib"/libparakeet.so* \
+    "$VENV/.ultratranscribr-whisper-build.sha256" \
+    "$VENV/.ultratranscribr-whisper-revision" \
     2>/dev/null || true
 }
 
-whisper_build_is_current() {
+crispasr_build_is_current() {
   local key="$1"
   local revision="$2"
   [[ "$FORCE_REBUILD" != "1" ]] || return 1
-  [[ -x "$VENV/bin/whisper-server" ]] || return 1
+  [[ -x "$VENV/bin/crispasr" ]] || return 1
   [[ -f "$BUILD_MARKER" ]] || return 1
-  [[ -f "$WHISPER_REVISION_MARKER" ]] || return 1
+  [[ -f "$CRISPASR_REVISION_MARKER" ]] || return 1
   [[ "$(cat "$BUILD_MARKER")" == "$key" ]] || return 1
-  [[ "$(cat "$WHISPER_REVISION_MARKER")" == "$revision" ]] || return 1
+  [[ "$(cat "$CRISPASR_REVISION_MARKER")" == "$revision" ]] || return 1
   compgen -G "$VENV/lib/libggml-sycl.so*" >/dev/null || return 1
-  verify_installed_whisper >/dev/null 2>&1 || return 1
+  verify_installed_asr >/dev/null 2>&1 || return 1
   return 0
 }
 
-prepare_whisper_source() {
+prepare_crispasr_source() {
   mkdir -p "$CACHE"
-  if [[ ! -d "$WCPP/.git" ]]; then
-    rm -rf "$WCPP"
-    git clone --filter=blob:none --no-checkout https://github.com/ggml-org/whisper.cpp.git "$WCPP" \
-      || die "Clone whisper.cpp fallito"
+  if [[ ! -d "$CRISPASR_DIR/.git" ]]; then
+    rm -rf "$CRISPASR_DIR"
+    git clone --filter=blob:none --no-checkout https://github.com/CrispStrobe/CrispASR.git "$CRISPASR_DIR" \
+      || die "Clone CrispASR fallito"
   fi
 
-  log "Risolvo whisper.cpp ref '$WHISPER_REF'..."
-  git -C "$WCPP" fetch --force --depth 1 origin "$WHISPER_REF" \
-    || die "Impossibile scaricare whisper.cpp ref '$WHISPER_REF'"
+  log "Risolvo CrispASR ref '$CRISPASR_REF'..."
+  git -C "$CRISPASR_DIR" fetch --force --depth 1 origin "$CRISPASR_REF" \
+    || die "Impossibile scaricare CrispASR ref '$CRISPASR_REF'"
 
-  WHISPER_REVISION="$(git -C "$WCPP" rev-parse 'FETCH_HEAD^{commit}' 2>/dev/null)" \
-    || die "Impossibile risolvere whisper.cpp ref '$WHISPER_REF' a un commit"
-  [[ -n "$WHISPER_REVISION" ]] || die "Revisione whisper.cpp vuota"
+  CRISPASR_REVISION="$(git -C "$CRISPASR_DIR" rev-parse 'FETCH_HEAD^{commit}' 2>/dev/null)" \
+    || die "Impossibile risolvere CrispASR ref '$CRISPASR_REF' a un commit"
+  [[ -n "$CRISPASR_REVISION" ]] || die "Revisione CrispASR vuota"
 
-  git -C "$WCPP" checkout --detach --force "$WHISPER_REVISION" \
-    || die "Checkout whisper.cpp $WHISPER_REVISION fallito"
-  git -C "$WCPP" apply --check "$ROOT/patches/whisper-vad-word-timestamps.patch" \
-    || die "La correzione dei tempi non è compatibile con questa revisione whisper.cpp"
-  git -C "$WCPP" apply "$ROOT/patches/whisper-vad-word-timestamps.patch" \
-    || die "Applicazione della correzione dei tempi fallita"
-  log "whisper.cpp: $WHISPER_REF -> $WHISPER_REVISION"
+  git -C "$CRISPASR_DIR" checkout --detach --force "$CRISPASR_REVISION" \
+    || die "Checkout CrispASR $CRISPASR_REVISION fallito"
+  # ggml carries the SYCL backend; c2pa-audio is linked by the command-line program.
+  git -C "$CRISPASR_DIR" submodule update --init --force --depth 1 ggml third_party/c2pa-audio \
+    || die "Sottomoduli CrispASR non scaricati"
+  log "CrispASR: $CRISPASR_REF -> $CRISPASR_REVISION"
 }
 
-verify_built_whisper_runtime() {
-  local server="$WCPP/build/bin/whisper-server"
-  [[ -x "$server" ]] || die "Binary whisper.cpp mancante: $server"
-  LD_LIBRARY_PATH="$WCPP/build/bin:${LD_LIBRARY_PATH:-}" "$server" --help >/dev/null 2>&1 \
-    || die "Binary whisper.cpp non avviabile: $server"
+verify_built_crispasr_runtime() {
+  local server="$CRISPASR_DIR/build/bin/crispasr"
+  [[ -x "$server" ]] || die "Programma CrispASR mancante: $server"
+  "$server" --help >/dev/null 2>&1 \
+    || die "Programma CrispASR non avviabile: $server"
   ldd "$server" 2>/dev/null | grep -Eq 'libggml-sycl|libsycl' \
-    || die "Binary whisper.cpp senza linkage SYCL: $server"
+    || die "Programma CrispASR senza linkage SYCL: $server"
 }
 
-package_whisper_runtime() {
-  local build_bin="$WCPP/build/bin"
-  local server="$build_bin/whisper-server"
-  [[ -x "$server" ]] || die "whisper-server non trovato nella build"
+package_crispasr_runtime() {
+  local build="$CRISPASR_DIR/build"
+  local server="$build/bin/crispasr"
+  [[ -x "$server" ]] || die "crispasr non trovato nella build"
 
-  install -Dm755 "$server" "$VENV/bin/whisper-server"
+  install -Dm755 "$server" "$VENV/bin/crispasr"
   mkdir -p "$VENV/lib"
   rm -f \
     "$VENV/lib"/libggml*.so* \
-    "$VENV/lib"/libwhisper.so* \
-    "$VENV/lib"/libparakeet.so* \
+    "$VENV/lib"/libcrispasr.so* \
     2>/dev/null || true
 
   local copied=0
@@ -243,27 +232,27 @@ package_whisper_runtime() {
     cp -a "$library" "$VENV/lib/"
     copied=1
   done < <(
-    find "$build_bin" -maxdepth 1 \
-      \( -name 'libggml*.so*' -o -name 'libwhisper.so*' \) \
+    find "$build" -path '*/CMakeFiles' -prune -o \
+      \( -name 'libggml*.so*' -o -name 'libcrispasr.so*' \) \
       \( -type f -o -type l \) -print0
   )
-  [[ "$copied" == "1" ]] || die "Librerie whisper.cpp non trovate nella build"
+  [[ "$copied" == "1" ]] || die "Librerie CrispASR non trovate nella build"
   compgen -G "$VENV/lib/libggml-sycl.so*" >/dev/null \
     || die "libggml-sycl non installata"
 }
 
-build_whisper_runtime() {
+build_crispasr_runtime() {
   local key="$1"
   local revision="$2"
-  if whisper_build_is_current "$key" "$revision"; then
-    log "whisper.cpp/SYCL invariato: salto configurazione e build."
+  if crispasr_build_is_current "$key" "$revision"; then
+    log "CrispASR/SYCL invariato: salto configurazione e build."
     return
   fi
 
   local installed_revision=""
   local installed_key=""
-  if [[ -f "$WHISPER_REVISION_MARKER" ]]; then
-    installed_revision="$(cat "$WHISPER_REVISION_MARKER")"
+  if [[ -f "$CRISPASR_REVISION_MARKER" ]]; then
+    installed_revision="$(cat "$CRISPASR_REVISION_MARKER")"
   fi
   if [[ -f "$BUILD_MARKER" ]]; then
     installed_key="$(cat "$BUILD_MARKER")"
@@ -272,36 +261,36 @@ build_whisper_runtime() {
   if [[ "$FORCE_REBUILD" == "1" \
         || "$installed_revision" != "$revision" \
         || "$installed_key" != "$key" ]]; then
-    log "Pulizia build whisper.cpp: revisione o configurazione da aggiornare."
-    rm -rf "$WCPP/build"
+    log "Pulizia build CrispASR: revisione o configurazione da aggiornare."
+    rm -rf "$CRISPASR_DIR/build"
   fi
 
-  log "Build whisper.cpp SYCL richiesta."
-  cmake -S "$WCPP" -B "$WCPP/build" \
+  log "Build CrispASR SYCL richiesta."
+  cmake -S "$CRISPASR_DIR" -B "$CRISPASR_DIR/build" \
     -DGGML_SYCL=ON \
     -DGGML_SYCL_F16=ON \
-    -DWHISPER_BUILD_TESTS=OFF \
-    -DWHISPER_BUILD_EXAMPLES=ON \
-    -DWHISPER_BUILD_SERVER=ON \
+    -DCRISPASR_BUILD_TESTS=OFF \
+    -DCRISPASR_BUILD_EXAMPLES=ON \
+    -DCRISPASR_BUILD_SERVER=ON \
     -DCMAKE_C_COMPILER=icx \
     -DCMAKE_CXX_COMPILER=icpx \
     -DCMAKE_BUILD_TYPE=Release \
     || die "Configurazione CMake fallita"
-  cmake --build "$WCPP/build" \
-    --target whisper-server \
+  cmake --build "$CRISPASR_DIR/build" \
+    --target crispasr-cli \
     --config Release -j"$(nproc)" \
-    || die "Build whisper.cpp fallita"
+    || die "Build CrispASR fallita"
 
-  verify_built_whisper_runtime
-  package_whisper_runtime
-  if ! verify_installed_whisper; then
-    die "whisper-server SYCL non eseguibile con il runtime oneAPI corrente"
+  verify_built_crispasr_runtime
+  package_crispasr_runtime
+  if ! verify_installed_asr; then
+    die "CrispASR SYCL non eseguibile con il runtime oneAPI corrente"
   fi
   printf '%s\n' "$key" > "$BUILD_MARKER"
-  printf '%s\n' "$revision" > "$WHISPER_REVISION_MARKER"
+  printf '%s\n' "$revision" > "$CRISPASR_REVISION_MARKER"
 }
 
-build_whisper_stack() (
+build_crispasr_stack() (
   # oneAPI is scoped to this subshell. The Python/PyTorch process must not
   # inherit its LD_LIBRARY_PATH because PyTorch XPU ships its own Intel runtime.
   set +u
@@ -312,10 +301,10 @@ build_whisper_stack() (
   command -v icx >/dev/null || die "icx non disponibile dopo setvars.sh"
   command -v icpx >/dev/null || die "icpx non disponibile dopo setvars.sh"
 
-  prepare_whisper_source
+  prepare_crispasr_source
   local key
-  key="$(build_key "$WHISPER_REVISION")"
-  build_whisper_runtime "$key" "$WHISPER_REVISION"
+  key="$(build_key "$CRISPASR_REVISION")"
+  build_crispasr_runtime "$key" "$CRISPASR_REVISION"
 )
 
 build_and_install_rust() {
@@ -331,13 +320,12 @@ build_and_install_rust() {
   # Sync minimal XPU worker scripts & assets into INSTALL_DIR when installing out-of-tree
   if [[ "$(realpath "$ROOT")" != "$(realpath "$INSTALL_DIR")" ]]; then
     rm -rf "$INSTALL_DIR/core" "$INSTALL_DIR/config" "$INSTALL_DIR/assets" "$INSTALL_DIR/patches"
+    rm -f "$INSTALL_DIR/requirements-qwen.txt"
     cp -a "$ROOT/core" "$INSTALL_DIR/core"
     cp -a "$ROOT/config" "$INSTALL_DIR/config"
     cp -a "$ROOT/assets" "$INSTALL_DIR/assets"
-    cp -a "$ROOT/patches" "$INSTALL_DIR/patches"
     install -Dm644 "$ROOT/requirements.txt" "$INSTALL_DIR/requirements.txt"
     install -Dm644 "$ROOT/requirements-xpu.txt" "$INSTALL_DIR/requirements-xpu.txt"
-    install -Dm644 "$ROOT/requirements-qwen.txt" "$INSTALL_DIR/requirements-qwen.txt"
   fi
   log "Installato binario: $INSTALLED_BIN (symlink: $BIN_SYMLINK)"
 }
@@ -399,15 +387,15 @@ main() {
 
   if [[ "$RUST_ONLY" != "1" ]]; then
     if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -V >/dev/null 2>&1; then
-      log "Creo ambiente virtuale Python per worker XPU (Qwen/Community-1/Demucs) e whisper-server."
+      log "Creo ambiente virtuale Python per worker XPU (Community-1/Demucs) e CrispASR."
       rm -rf "$VENV"
       "$py" -m venv "$VENV"
     fi
 
     install_python_dependencies
-    remove_legacy_parakeet_runtime
-    build_whisper_stack
-    run_app_command --prepare-models || die "Download dei modelli Whisper fallito"
+    remove_legacy_runtimes
+    build_crispasr_stack
+    run_app_command --prepare-models || die "Download dei modelli Cohere Transcribe 2 fallito"
     run_app_command --check || die "Self-check finale fallito. Consulta il report sopra."
   fi
 

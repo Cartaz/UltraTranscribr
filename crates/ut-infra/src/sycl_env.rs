@@ -1,7 +1,7 @@
-//! Coherent process environment for the SYCL `whisper-server`.
+//! Coherent process environment for the SYCL CrispASR server.
 //!
 //! oneAPI must come *before* the application libraries: the `.venv` ships the older Intel runtime
-//! bundled with PyTorch XPU, and loading its UR adapters makes whisper.cpp abort at startup.
+//! bundled with PyTorch XPU, and loading its UR adapters makes the ggml SYCL backend abort at startup.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -79,7 +79,7 @@ pub fn merge_library_path(oneapi: &str, app_dirs: &[PathBuf], inherited: &str) -
     parts.join(":")
 }
 
-pub fn build_whisper_sycl_env(project_root: &Path) -> HashMap<String, String> {
+pub fn build_asr_sycl_env(project_root: &Path) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     let app_dirs: Vec<PathBuf> = [project_root.join(".venv/lib"), project_root.join("lib")]
         .into_iter()
