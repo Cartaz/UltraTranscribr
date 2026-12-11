@@ -4190,7 +4190,7 @@ dependencies = [
 
 [[package]]
 name = "ut-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4201,7 +4201,7 @@ dependencies = [
 
 [[package]]
 name = "ut-infra"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "futures-util",
  "jiff",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "ut-ui"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "cosmic-text",
  "iced",
