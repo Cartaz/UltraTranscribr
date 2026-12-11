@@ -228,6 +228,8 @@ impl AppController {
             .spawn(move || {
                 controller.recover_orphaned_recordings();
                 controller.prune_archives();
+                // The meeting page shows a missing 2B before the first manual refresh.
+                controller.refresh_meeting_models_status();
             });
         if let Err(e) = spawned {
             tracing::error!("Recupero all'avvio non eseguito: {e}");

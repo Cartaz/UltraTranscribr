@@ -822,7 +822,7 @@ impl AppController {
         let pcm_path = work.join("audio.pcm");
         let total = decode_pcm(audio.to_path_buf(), pcm_path.clone(), &run.cancel).await?;
         // VAD splits the text at pauses and keeps the silence out of the model.
-        let _user = self
+        let mut _user = self
             .ensure_backend(Some(AsrModel::Full), true, false, true, &run.cancel)
             .await?;
         let started = Instant::now();
@@ -846,9 +846,10 @@ impl AppController {
             };
             pcm.truncate(cut * 2);
             let wav = encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE);
-            let mut attempt = 0;
+            // A transient failure must not throw away the pieces already done: a failed request
+            // is retried, a crashed engine is restarted, each a bounded number of times.
+            let (mut failures, mut restarts) = (0, 0);
             let reply = loop {
-                attempt += 1;
                 requests += 1;
                 let reply = self
                     .asr
@@ -863,23 +864,30 @@ impl AppController {
                         &run.cancel,
                     )
                     .await;
-                match reply {
+                let e = match reply {
                     Ok(reply) => break reply,
-                    // A transient failure must not throw away the pieces already done.
-                    Err(e)
-                        if attempt >= PIECE_ATTEMPTS
-                            || run.cancel.is_cancelled()
-                            || !self.asr.is_running() =>
-                    {
+                    Err(e) if run.cancel.is_cancelled() => return Err(e),
+                    Err(e) => e,
+                };
+                tracing::warn!("Tratto della riunione da ritentare: {e}");
+                // A killed server drops its connections just before it can be seen to exit.
+                tokio::time::sleep(Duration::from_secs_f64(
+                    ProcessDefaults::TRANSCRIBE_RETRY_DELAY_S,
+                ))
+                .await;
+                if self.asr.is_running() {
+                    failures += 1;
+                    if failures >= PIECE_ATTEMPTS {
                         return Err(e);
                     }
-                    Err(e) => {
-                        tracing::warn!("Tratto della riunione da ritentare: {e}");
-                        tokio::time::sleep(Duration::from_secs_f64(
-                            ProcessDefaults::TRANSCRIBE_RETRY_DELAY_S,
-                        ))
-                        .await;
+                } else {
+                    restarts += 1;
+                    if restarts >= PIECE_ATTEMPTS {
+                        return Err(e);
                     }
+                    _user = self
+                        .ensure_backend(Some(AsrModel::Full), true, false, true, &run.cancel)
+                        .await?;
                 }
             };
             let committed = segments.last().map_or(0.0, |s| s.end);

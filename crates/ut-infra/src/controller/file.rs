@@ -367,7 +367,13 @@ impl AppController {
         vad: bool,
         cancel: &CancellationToken,
     ) -> Result<crate::asr::AsrUser, String> {
-        self.ensure_backend(Some(AsrModel::Full), vad, self.is_dictating(), true, cancel)
+        let dictating = self.is_dictating();
+        if music_needs_engine_without_vad(dictating, vad, self.asr.server_vad_enabled()) {
+            return Err(
+                "Termina la dettatura: la modalità musica richiede il motore senza VAD".to_string(),
+            );
+        }
+        self.ensure_backend(Some(AsrModel::Full), vad, dictating, true, cancel)
             .await
     }
 
@@ -732,6 +738,11 @@ pub(super) fn parse_asr_segments(raw: &[Value]) -> Vec<TranscriptSegment> {
         .collect()
 }
 
+/// During a dictation the running engine keeps its mode: a VAD would cut the music out.
+fn music_needs_engine_without_vad(dictating: bool, vad: bool, server_vad: bool) -> bool {
+    dictating && !vad && server_vad
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +911,13 @@ mod tests {
         let id = jobs[0].session_id.as_ref().unwrap();
         assert_eq!(f.ctrl.history.get_session(id).unwrap().source, "recovery");
         f.ctrl.delete_recovery(&inside).unwrap();
+    }
+
+    #[test]
+    fn music_waits_for_a_dictation_that_holds_a_vad_engine() {
+        assert!(music_needs_engine_without_vad(true, false, true));
+        assert!(!music_needs_engine_without_vad(true, false, false));
+        assert!(!music_needs_engine_without_vad(true, true, true));
+        assert!(!music_needs_engine_without_vad(false, false, true));
     }
 }

@@ -549,12 +549,12 @@ impl DictationWindow {
             .rfind(|end| (MIN_AUDIO..self.audio.len()).contains(end));
         let (boundary, head) = match boundary {
             Some(boundary) => {
-                let head: Vec<&str> = timed
+                let head: String = timed
                     .iter()
                     .filter(|(end, _)| *end <= boundary)
                     .map(|(_, text)| text.as_str())
                     .collect();
-                (boundary, head.join(" "))
+                (boundary, head.trim().to_string())
             }
             // No pause in ~30 s: close it all.
             None if self.audio.len() >= HARD_CAP => (self.audio.len(), text.to_string()),
@@ -573,6 +573,8 @@ const WORD_PAUSE_S: f64 = 0.3;
 
 /// End sample and text of every span the window may be closed after: each segment, split
 /// further at the pauses between its words. Without VAD a whole request is one segment.
+/// Concatenated, the texts give back the transcript: a segment starts with a space, a span
+/// inside it keeps the engine's spacing and ends only where the text has a space.
 fn timed_spans(segments: &[Value]) -> Option<Vec<(usize, String)>> {
     let sample = |seconds: f64| (seconds.max(0.0) * RATE as f64) as usize;
     let mut spans = Vec::new();
@@ -595,19 +597,28 @@ fn timed_spans(segments: &[Value]) -> Option<Vec<(usize, String)>> {
         // The text keeps the engine's own spacing (none between Chinese or Japanese words):
         // each span is cut out of it after the last of its words.
         let Some(word_ends) = word_offsets(text, &words) else {
-            spans.push((sample(end), text.trim().to_string()));
+            spans.push((sample(end), format!(" {}", text.trim())));
             continue;
         };
         let mut from = 0;
         for (i, (_, word_end, _)) in words.iter().enumerate() {
             let next_start = words.get(i + 1).map(|w| w.0);
-            if next_start.is_none_or(|start| start - word_end >= WORD_PAUSE_S) {
+            // Committed text is compared word by word, split at spaces: a cut where the text
+            // has none (Chinese, Japanese) would split one of its words and repeat it.
+            let spaced = text[word_ends[i]..].starts_with(char::is_whitespace);
+            if next_start.is_none_or(|start| start - word_end >= WORD_PAUSE_S && spaced) {
                 let to = if next_start.is_none() {
                     text.len()
                 } else {
                     word_ends[i]
                 };
-                spans.push((sample(*word_end), text[from..to].trim().to_string()));
+                let span = &text[from..to];
+                let span = if from == 0 {
+                    format!(" {}", span.trim())
+                } else {
+                    span.trim_end().to_string()
+                };
+                spans.push((sample(*word_end), span));
                 from = to;
             }
         }
@@ -802,6 +813,28 @@ mod tests {
     }
 
     #[test]
+    fn chinese_is_closed_without_spaces_or_repetitions() {
+        let mut w = DictationWindow::default();
+        w.append(&voice(26.0));
+        let word =
+            |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
+        let one = [json!({"end": 26.0, "text": "你好世界", "words": [
+            word("你好", 1.0, 12.0),
+            word("世界", 13.0, 26.0),
+        ]})];
+        w.accept("你好世界", &one, false);
+        assert_eq!(
+            w.audio.len(),
+            RATE * 26,
+            "no cut inside a word of the committer"
+        );
+        w.append(&voice(3.5));
+        w.accept("你好世界", &one, false);
+        assert!(w.audio.is_empty());
+        assert_eq!(w.committer.committed_text(), "你好世界");
+    }
+
+    #[test]
     fn spans_keep_the_spacing_of_the_text() {
         let word =
             |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
@@ -813,12 +846,27 @@ mod tests {
         );
         assert_eq!(
             timed_spans(&[zh]).unwrap(),
-            vec![(RATE, "你好".to_string()), (4 * RATE, "世界".to_string())]
+            vec![(4 * RATE, " 你好世界".to_string())]
+        );
+        let it = segment(
+            "prima frase. seconda",
+            vec![
+                word("prima", 0.0, 0.5),
+                word("frase.", 0.6, 1.0),
+                word("seconda", 2.0, 4.0),
+            ],
+        );
+        assert_eq!(
+            timed_spans(&[it]).unwrap(),
+            vec![
+                (RATE, " prima frase.".to_string()),
+                (4 * RATE, " seconda".to_string())
+            ]
         );
         let unmatched = segment("altro testo", vec![word("parola", 0.0, 1.0)]);
         assert_eq!(
             timed_spans(&[unmatched]).unwrap(),
-            vec![(4 * RATE, "altro testo".to_string())]
+            vec![(4 * RATE, " altro testo".to_string())]
         );
     }
 

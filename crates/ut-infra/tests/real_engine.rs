@@ -36,6 +36,12 @@ async fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the installed CrispASR, the models and an Intel GPU"]
 async fn nano_is_swapped_for_the_full_model_and_back() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "ut_infra=info".into()),
+        )
+        .try_init();
     let (root, cache, audio) = (
         env_path("ULTRATRANSCRIBR_E2E_ROOT"),
         env_path("ULTRATRANSCRIBR_E2E_CACHE"),
