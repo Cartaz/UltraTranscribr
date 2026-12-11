@@ -40,6 +40,7 @@ const PIECE_S: u64 = 300;
 /// The cut falls on the quietest 100 ms within the last seconds of a piece.
 const CUT_SEARCH_S: u64 = 20;
 const PIECE_TIMEOUT: Duration = Duration::from_secs(900);
+const PIECE_ATTEMPTS: u32 = 3;
 const RATE: u64 = ProcessDefaults::SAMPLE_RATE as u64;
 const MAX_SOURCES: usize = 8;
 pub(super) const MAX_SPEAKERS: u32 = 20;
@@ -208,6 +209,12 @@ impl AppController {
 
     fn require_meeting_models(&self) -> Result<(), String> {
         let status = self.refresh_meeting_models_status();
+        if status.transcription_model_missing {
+            return Err(format!(
+                "Scarica {} in Impostazioni prima di avviare la riunione.",
+                AsrModel::Full.label()
+            ));
+        }
         if !status.ready {
             return Err(if status.error.is_empty() {
                 "Prepara i modelli delle riunioni prima di avviare la riunione.".to_string()
@@ -832,20 +839,43 @@ impl AppController {
                 len as usize
             };
             pcm.truncate(cut * 2);
-            let reply = self
-                .asr
-                .transcribe(
-                    TranscribeRequest {
-                        wav: encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE),
-                        language: &run.language,
-                        verbose: true,
-                        priority: InferencePriority::Batch,
-                        timeout: PIECE_TIMEOUT,
-                    },
-                    &run.cancel,
-                )
-                .await?;
-            requests += 1;
+            let wav = encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE);
+            let mut attempt = 0;
+            let reply = loop {
+                attempt += 1;
+                requests += 1;
+                let reply = self
+                    .asr
+                    .transcribe(
+                        TranscribeRequest {
+                            wav: wav.clone(),
+                            language: &run.language,
+                            verbose: true,
+                            priority: InferencePriority::Batch,
+                            timeout: PIECE_TIMEOUT,
+                        },
+                        &run.cancel,
+                    )
+                    .await;
+                match reply {
+                    Ok(reply) => break reply,
+                    // A transient failure must not throw away the pieces already done.
+                    Err(e)
+                        if attempt >= PIECE_ATTEMPTS
+                            || run.cancel.is_cancelled()
+                            || !self.asr.is_running() =>
+                    {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Tratto della riunione da ritentare: {e}");
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            ProcessDefaults::TRANSCRIBE_RETRY_DELAY_S,
+                        ))
+                        .await;
+                    }
+                }
+            };
             let committed = segments.last().map_or(0.0, |s| s.end);
             segments.extend(normalize_chunk_segments(
                 &parse_asr_segments(&reply.segments()),

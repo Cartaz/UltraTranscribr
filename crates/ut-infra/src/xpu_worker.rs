@@ -24,6 +24,8 @@ pub struct MeetingModelsStatus {
     pub progress: u32,
     pub error: String,
     pub download_mb: u64,
+    /// The 2B transcription model is not installed (it is managed in Settings).
+    pub transcription_model_missing: bool,
 }
 
 /// Local assets pinned by `config/meeting-models.json`.

@@ -233,7 +233,9 @@ fn view_acquisition_card(state: &AppState) -> Element<'_, Message> {
         .spacing(12),
     );
 
-    let engine_ready = !state.settings_dirty && state.meeting_models.ready;
+    let engine_ready = !state.settings_dirty
+        && state.meeting_models.ready
+        && !state.meeting_models.transcription_model_missing;
     let can_start = if state.meeting_from_file {
         // A running queue accepts more recordings.
         engine_ready
@@ -502,6 +504,12 @@ fn view_engine(state: &AppState, busy: bool) -> Element<'_, Message> {
         locked_field("Cohere Transcribe 2 · Community-1")
     ]
     .spacing(6);
+    if speakers.transcription_model_missing {
+        col = col.push(accent_help(
+            "Scarica Cohere Transcribe 2 (4,3 GB) in Impostazioni per trascrivere le riunioni."
+                .to_string(),
+        ));
+    }
     if !speakers.error.is_empty() {
         col = col.push(accent_help(speakers.error.clone()));
     } else if !speakers.ready && !speakers.busy {

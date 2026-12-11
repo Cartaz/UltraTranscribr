@@ -124,6 +124,8 @@ const STALE_ROUTES_WAIT: Duration = Duration::from_secs(5);
 /// How long the engine stays idle before Nano replaces the full model.
 const NANO_RESTORE_DELAY: Duration = Duration::from_secs(5);
 const NANO_POLL: Duration = Duration::from_secs(1);
+const NANO_RETRY_MIN: Duration = Duration::from_secs(30);
+const NANO_RETRY_MAX: Duration = Duration::from_secs(600);
 const IN_USE_RETRIES: u32 = 10;
 const IN_USE_RETRY_DELAY: Duration = Duration::from_millis(200);
 
@@ -445,6 +447,14 @@ impl AppController {
         {
             return Ok(user);
         }
+        // Dictation keeps its model: refuse before downloading or loading anything.
+        if let Some(wanted) = model
+            && self.is_dictating()
+            && self.asr.is_running()
+            && self.loaded_asr_model() != Some(wanted)
+        {
+            return Err(dictation_holds_engine(wanted));
+        }
         let result = self
             .prepare_backend(model, vad, preserve_running_mode, warm_up, cancel)
             .await;
@@ -530,10 +540,13 @@ impl AppController {
                         }
                     }
                 }
+                Err(AsrError::InUse) if self.is_dictating() => {
+                    return Err(dictation_holds_engine(wanted));
+                }
                 Err(AsrError::InUse) => {
                     return Err(format!(
-                        "Il motore di trascrizione è in uso: attendi la fine della dettatura \
-                         per caricare {}",
+                        "Il motore di trascrizione è in uso: impossibile caricare {}. Riprova \
+                         tra qualche secondo.",
                         wanted.label()
                     ));
                 }
@@ -553,12 +566,20 @@ impl AppController {
     pub async fn keep_nano_ready(self: Arc<Self>) {
         let mut idle_since: Option<Instant> = None;
         let mut startup = true;
+        // A failing load is retried less and less often, not every few seconds.
+        let mut backoff = NANO_RETRY_MIN;
+        let mut retry_at = Instant::now();
         while !self.is_shutting_down() {
-            if self.nano_wanted() {
+            if self.nano_wanted() && Instant::now() >= retry_at {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 // A short pause keeps consecutive jobs from reloading Nano in between.
                 if startup || since.elapsed() >= NANO_RESTORE_DELAY {
-                    self.load_nano().await;
+                    if self.load_nano().await {
+                        backoff = NANO_RETRY_MIN;
+                    } else {
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(NANO_RETRY_MAX);
+                    }
                     idle_since = None;
                 }
             } else {
@@ -582,10 +603,12 @@ impl AppController {
             && !(self.asr.is_running() && self.loaded_asr_model() == Some(AsrModel::Nano))
     }
 
-    async fn load_nano(&self) {
+    /// `false` only when the load failed on its own (not given way to another activity).
+    async fn load_nano(&self) -> bool {
         let _loading = self.preload.lock().await;
         let cancel = CancellationToken::new();
         *locked(&self.nano_load) = Some(cancel.clone());
+        let mut loaded = true;
         if self.nano_wanted() {
             let cfg = self.settings();
             if let Err(e) = self
@@ -593,12 +616,14 @@ impl AppController {
                 .await
                 && !cancel.is_cancelled()
             {
+                loaded = false;
                 self.error(&format!(
                     "Caricamento di Cohere Transcribe 2 Nano fallito: {e}"
                 ));
             }
         }
         *locked(&self.nano_load) = None;
+        loaded
     }
 
     /// Takes the GPU for the XPU workers. A Nano load gives way: the server it starts would be
@@ -639,6 +664,13 @@ impl AppController {
             self.error(&e);
         }
     }
+}
+
+fn dictation_holds_engine(wanted: AsrModel) -> String {
+    format!(
+        "Il motore di trascrizione è in uso dalla dettatura: attendine la fine per caricare {}",
+        wanted.label()
+    )
 }
 
 #[cfg(test)]

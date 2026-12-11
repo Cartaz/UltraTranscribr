@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+use ut_core::constants::AsrModel;
 
 use super::{AppController, locked};
 use crate::asr_models::AsrModelInfo;
@@ -186,6 +187,10 @@ impl AppController {
             } else {
                 fresh.error.clone()
             },
+            transcription_model_missing: self
+                .asr_models
+                .cached_model_path(AsrModel::Full.id())
+                .is_none(),
             ..fresh
         };
         state.meeting_models.clone()

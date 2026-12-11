@@ -362,7 +362,8 @@ impl AsrBackend {
         }
     }
 
-    /// One throwaway inference compiles the SYCL kernels; real requests queue behind it.
+    /// One throwaway inference compiles the SYCL kernels (about 8 s for Nano on the Arc iGPU);
+    /// real requests queue behind it.
     fn start_warm_up(&self, port: u16, beam_size: u32) {
         let http = self.http.clone();
         let mut seed = 0x2545_F491u32;
@@ -378,12 +379,16 @@ impl AsrBackend {
             let Ok(part) = wav_part(encode_pcm16_to_wav(&pcm, 16_000)) else {
                 return;
             };
+            // With a VAD model loaded the server always runs VAD, which would drop the noise
+            // before the model: a threshold near zero lets it through. Word timestamps compile
+            // the kernels of the verbose path too.
             let form = Form::new()
                 .part("file", part)
                 .text("temperature", "0.0")
-                .text("response_format", "json")
+                .text("response_format", "verbose_json")
+                .text("timestamp_granularities[]", "word")
                 .text("beam_size", beam_size.to_string())
-                .text("vad", "false");
+                .text("vad_threshold", "0.01");
             let url = format!("http://{}:{port}{TRANSCRIPTIONS}", SyclDefaults::HOST);
             if let Err(e) = http
                 .post(url)

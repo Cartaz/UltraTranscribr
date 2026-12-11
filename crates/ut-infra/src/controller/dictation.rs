@@ -541,14 +541,7 @@ impl DictationWindow {
     /// Commits the window up to a segment boundary (which falls between words) and keeps
     /// the rest as the beginning of the next segment.
     fn close_segment(&mut self, text: &str, segments: &[Value]) -> Option<StablePrefixUpdate> {
-        let timed: Vec<(usize, &str)> = segments
-            .iter()
-            .map(|s| {
-                let end = s.get("end").and_then(Value::as_f64)?;
-                let text = s.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                Some(((end.max(0.0) * RATE as f64) as usize, text))
-            })
-            .collect::<Option<_>>()?;
+        let timed = timed_spans(segments)?;
         let boundary = timed
             .iter()
             .take(timed.len().saturating_sub(1)) // the last one may still be growing
@@ -559,7 +552,7 @@ impl DictationWindow {
                 let head: Vec<&str> = timed
                     .iter()
                     .filter(|(end, _)| *end <= boundary)
-                    .map(|(_, text)| *text)
+                    .map(|(_, text)| text.as_str())
                     .collect();
                 (boundary, head.join(" "))
             }
@@ -573,6 +566,47 @@ impl DictationWindow {
         self.has_new_audio = !self.audio.is_empty();
         Some(update)
     }
+}
+
+/// Pause between two words that may close a segment.
+const WORD_PAUSE_S: f64 = 0.3;
+
+/// End sample and text of every span the window may be closed after: each segment, split
+/// further at the pauses between its words. Without VAD a whole request is one segment.
+fn timed_spans(segments: &[Value]) -> Option<Vec<(usize, String)>> {
+    let sample = |seconds: f64| (seconds.max(0.0) * RATE as f64) as usize;
+    let mut spans = Vec::new();
+    for segment in segments {
+        let end = segment.get("end").and_then(Value::as_f64)?;
+        let words: Vec<(f64, f64, &str)> = segment
+            .get("words")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                Some((
+                    w.get("start")?.as_f64()?,
+                    w.get("end")?.as_f64()?,
+                    w.get("word")?.as_str()?.trim(),
+                ))
+            })
+            .collect();
+        if words.is_empty() {
+            let text = segment.get("text").and_then(Value::as_str).unwrap_or("");
+            spans.push((sample(end), text.trim().to_string()));
+            continue;
+        }
+        let mut current: Vec<&str> = Vec::new();
+        for (i, (_, word_end, word)) in words.iter().enumerate() {
+            current.push(word);
+            let next_start = words.get(i + 1).map(|w| w.0);
+            if next_start.is_none_or(|start| start - word_end >= WORD_PAUSE_S) {
+                spans.push((sample(*word_end), current.join(" ")));
+                current.clear();
+            }
+        }
+    }
+    Some(spans)
 }
 
 fn voiced_frames(audio: &[f32]) -> impl Iterator<Item = usize> + '_ {
@@ -725,6 +759,24 @@ mod tests {
         assert_eq!(w.audio.len(), RATE * 6);
         assert_eq!(w.committer.committed_text(), "prima frase seconda frase");
         assert!(w.has_new_audio);
+    }
+
+    #[test]
+    fn a_single_segment_is_cut_at_a_pause_between_words() {
+        let mut w = DictationWindow::default();
+        w.append(&voice(26.0));
+        let word =
+            |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
+        let one = [
+            json!({"end": 26.0, "text": "prima frase. seconda", "words": [
+                word("prima", 1.0, 5.0),
+                word("frase.", 5.1, 12.0),
+                word("seconda", 13.0, 26.0),
+            ]}),
+        ];
+        w.accept("prima frase. seconda", &one, false);
+        assert_eq!(w.committer.committed_text(), "prima frase.");
+        assert_eq!(w.audio.len(), RATE * 14);
     }
 
     #[test]
