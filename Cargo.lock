@@ -4218,6 +4218,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "ut-core",
  "uuid",
  "zbus",

@@ -198,7 +198,7 @@ mod tests {
         let id = f
             .ctrl
             .meetings
-            .create("Qwen3-ASR-1.7B", "it", "microphone", "", "realtime", 0)
+            .create("cohere-transcribe-2", "it", "microphone", "", "realtime", 0)
             .unwrap();
         let recordings = f.ctrl.paths.recordings_dir.clone();
         for name in [

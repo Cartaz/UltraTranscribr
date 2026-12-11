@@ -1,16 +1,19 @@
-//! Whisper and meeting model preparation, with progress and cancellation.
+//! Cohere Transcribe 2 and meeting model preparation, with progress and cancellation.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+use ut_core::constants::AsrModel;
 
 use super::{AppController, locked};
-use crate::whisper_models::WhisperModelInfo;
-use crate::xpu_worker::{QwenModelsStatus, XpuStage, inspect_qwen_models_status, run_xpu_stage};
+use crate::asr_models::AsrModelInfo;
+use crate::xpu_worker::{
+    MeetingModelsStatus, XpuStage, inspect_meeting_models_status, run_xpu_stage,
+};
 
-/// Progress of the Whisper model download in course.
+/// Progress of the transcription model download in course.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelOperation {
     pub model: String,
@@ -21,17 +24,17 @@ pub struct ModelOperation {
 pub(super) struct ModelsState {
     download: Option<ModelOperation>,
     download_cancel: Option<CancellationToken>,
-    qwen: QwenModelsStatus,
-    qwen_cancel: Option<CancellationToken>,
+    meeting_models: MeetingModelsStatus,
+    meeting_models_cancel: Option<CancellationToken>,
 }
 
 impl ModelsState {
-    pub(super) fn new(qwen: QwenModelsStatus) -> Self {
+    pub(super) fn new(meeting_models: MeetingModelsStatus) -> Self {
         Self {
             download: None,
             download_cancel: None,
-            qwen,
-            qwen_cancel: None,
+            meeting_models,
+            meeting_models_cancel: None,
         }
     }
 }
@@ -39,12 +42,11 @@ impl ModelsState {
 impl AppController {
     pub fn is_model_busy(&self) -> bool {
         let state = locked(&self.models);
-        state.download.is_some() || state.qwen_cancel.is_some()
+        state.download.is_some() || state.meeting_models_cancel.is_some()
     }
 
-    pub fn list_whisper_models(&self) -> Vec<WhisperModelInfo> {
-        self.whisper_models
-            .list_ui_models(&self.settings().model_size)
+    pub fn list_asr_models(&self) -> Vec<AsrModelInfo> {
+        self.asr_models.list_ui_models()
     }
 
     pub fn model_operation(&self) -> Option<ModelOperation> {
@@ -89,7 +91,7 @@ impl AppController {
     }
 
     /// Download needed by an activity that is starting.
-    pub(super) async fn download_whisper_model(
+    pub(super) async fn download_asr_model(
         &self,
         model: &str,
         cancel: CancellationToken,
@@ -102,7 +104,7 @@ impl AppController {
                 match &state.download {
                     Some(running) => awaited |= running.model == model,
                     None => {
-                        if let Some(path) = self.whisper_models.cached_model_path(model) {
+                        if let Some(path) = self.asr_models.cached_model_path(model) {
                             return Ok(path);
                         }
                         if awaited {
@@ -134,7 +136,7 @@ impl AppController {
         model: &str,
         cancel: &CancellationToken,
     ) -> Result<PathBuf, String> {
-        self.whisper_models
+        self.asr_models
             .download_model(model, cancel.clone(), |done, total| {
                 if let Some(op) = &mut locked(&self.models).download {
                     op.done_bytes = done;
@@ -144,20 +146,20 @@ impl AppController {
             .await
     }
 
-    pub fn delete_whisper_model(&self, model: &str) -> Result<bool, String> {
+    pub fn delete_asr_model(&self, model: &str) -> Result<bool, String> {
         if locked(&self.models).download.is_some() {
             return Err("Annulla prima il download in corso.".to_string());
         }
-        if self.whisper.active_users() > 0 {
+        if self.asr.active_users() > 0 {
             return Err(
                 "Termina le trascrizioni in corso prima di eliminare un modello.".to_string(),
             );
         }
-        let loaded = self.whisper.loaded_model();
-        if loaded.is_some() && loaded == self.whisper_models.cached_model_path(model) {
-            self.whisper.stop()?;
+        let loaded = self.asr.loaded_model();
+        if loaded.is_some() && loaded == self.asr_models.cached_model_path(model) {
+            self.asr.stop()?;
         }
-        let removed = self.whisper_models.delete_model(model)?;
+        let removed = self.asr_models.delete_model(model)?;
         if removed {
             self.info(&format!("Modello {model} eliminato"));
         }
@@ -166,72 +168,77 @@ impl AppController {
 
     // ---- Meeting models ----
 
-    pub fn qwen_status(&self) -> QwenModelsStatus {
-        locked(&self.models).qwen.clone()
+    pub fn meeting_models_status(&self) -> MeetingModelsStatus {
+        locked(&self.models).meeting_models.clone()
     }
 
     /// Re-reads the disk; keeps the running preparation and its last error.
-    pub fn refresh_qwen_status(&self) -> QwenModelsStatus {
-        let fresh = inspect_qwen_models_status(&self.project_root, &self.paths.english_models_dir);
+    pub fn refresh_meeting_models_status(&self) -> MeetingModelsStatus {
+        let fresh =
+            inspect_meeting_models_status(&self.project_root, &self.paths.meeting_models_dir);
         let mut state = locked(&self.models);
-        let busy = state.qwen_cancel.is_some();
-        state.qwen = QwenModelsStatus {
+        let busy = state.meeting_models_cancel.is_some();
+        state.meeting_models = MeetingModelsStatus {
             busy,
             ready: fresh.ready && !busy,
-            progress: state.qwen.progress,
+            progress: state.meeting_models.progress,
             error: if fresh.error.is_empty() && !fresh.ready {
-                state.qwen.error.clone()
+                state.meeting_models.error.clone()
             } else {
                 fresh.error.clone()
             },
+            transcription_model_missing: self
+                .asr_models
+                .cached_model_path(AsrModel::Full.id())
+                .is_none(),
             ..fresh
         };
-        state.qwen.clone()
+        state.meeting_models.clone()
     }
 
     /// Downloads and verifies the meeting models.
-    pub fn prepare_qwen_models(self: &Arc<Self>) -> Result<(), String> {
+    pub fn prepare_meeting_models(self: &Arc<Self>) -> Result<(), String> {
         if self.is_meeting_busy() || self.is_batch_busy() {
             return Err("Una riunione è in corso.".to_string());
         }
-        let status = self.refresh_qwen_status();
+        let status = self.refresh_meeting_models_status();
         if !status.dependencies_ready {
             return Err(status.error);
         }
         let cancel = CancellationToken::new();
         {
             let mut state = locked(&self.models);
-            if state.qwen_cancel.is_some() {
+            if state.meeting_models_cancel.is_some() {
                 return Ok(());
             }
-            state.qwen_cancel = Some(cancel.clone());
-            state.qwen.busy = true;
-            state.qwen.ready = false;
-            state.qwen.progress = 0;
-            state.qwen.error.clear();
+            state.meeting_models_cancel = Some(cancel.clone());
+            state.meeting_models.busy = true;
+            state.meeting_models.ready = false;
+            state.meeting_models.progress = 0;
+            state.meeting_models.error.clear();
         }
         let ctrl = Arc::clone(self);
         tokio::spawn(async move {
-            let result = ctrl.run_qwen_download(&cancel).await;
-            locked(&ctrl.models).qwen_cancel = None;
+            let result = ctrl.run_meeting_models_download(&cancel).await;
+            locked(&ctrl.models).meeting_models_cancel = None;
             if let Err(e) = result {
                 if cancel.is_cancelled() {
                     ctrl.info("Preparazione dei modelli riunioni annullata");
                 } else {
-                    locked(&ctrl.models).qwen.error = e.clone();
+                    locked(&ctrl.models).meeting_models.error = e.clone();
                     ctrl.notify_error(format!("Preparazione modelli riunioni: {e}"));
                 }
             } else {
                 ctrl.info("Modelli riunioni pronti");
             }
-            ctrl.refresh_qwen_status();
+            ctrl.refresh_meeting_models_status();
         });
         Ok(())
     }
 
-    async fn run_qwen_download(&self, cancel: &CancellationToken) -> Result<(), String> {
+    async fn run_meeting_models_download(&self, cancel: &CancellationToken) -> Result<(), String> {
         let work = tempfile::Builder::new()
-            .prefix("qwen-models-")
+            .prefix("meeting-models-")
             .tempdir_in(&self.paths.cache_dir)
             .map_err(|e| e.to_string())?;
         let logs = self.paths.cache_dir.join("logs");
@@ -241,28 +248,27 @@ impl AppController {
                 stage: "download",
                 source: &self.paths.cache_dir,
                 work_dir: work.path(),
-                models_dir: &self.paths.english_models_dir,
+                models_dir: &self.paths.meeting_models_dir,
                 diarization_models: None,
                 speakers: 0,
-                language: "en",
                 logs_dir: &logs,
             },
             &self.gpu_guard,
             cancel,
-            |p| locked(&self.models).qwen.progress = p,
+            |p| locked(&self.models).meeting_models.progress = p,
         )
         .await
         .map(|_| ())
     }
 
-    pub fn cancel_qwen_preparation(&self) {
-        if let Some(cancel) = &locked(&self.models).qwen_cancel {
+    pub fn cancel_meeting_models_preparation(&self) {
+        if let Some(cancel) = &locked(&self.models).meeting_models_cancel {
             cancel.cancel();
         }
     }
 
     pub(super) fn cancel_model_operations(&self) {
         self.cancel_model_download();
-        self.cancel_qwen_preparation();
+        self.cancel_meeting_models_preparation();
     }
 }

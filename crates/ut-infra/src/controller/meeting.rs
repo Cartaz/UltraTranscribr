@@ -1,32 +1,47 @@
-//! Meetings: synchronized capture or file import, Qwen transcription, alignment and speakers.
+//! Meetings: synchronized capture or file import, Cohere Transcribe 2 transcription on the
+//! CrispASR server, then speakers on the XPU worker and their alignment to the words.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
+use ut_core::constants::{AsrModel, ProcessDefaults};
+use ut_core::inference_scheduler::InferencePriority;
 use ut_core::languages::meeting_language;
 use ut_core::meeting_alignment::{
     DiarizationTurn, align_speakers, build_speaker_id_mapping, preserve_review_edits,
     remap_speaker_ids,
 };
 use ut_core::models::{RecordingInfo, TranscriptSessionSummary};
+use ut_core::transcript_export::{TranscriptSegment, normalize_chunk_segments};
 
-use super::file::parse_whisper_segments;
+use super::file::{decode_pcm, parse_asr_segments};
 use super::live::CAPTURE_RATE;
 use super::{AppController, locked};
+use crate::asr::{TranscribeRequest, encode_pcm16_to_wav};
 use crate::audio::{PulseCaptureHandle, StreamRouteLease};
 use crate::media::{mix_recordings, normalize_media_to_flac, recording_info};
 use crate::meeting_store::LoadedMeeting;
 use crate::recorder::MicrophoneRecorder;
-use crate::xpu_worker::{QwenManifest, XpuStage, run_xpu_stage};
+use crate::xpu_worker::{MeetingManifest, XpuStage, run_xpu_stage};
 
-const ASR_MODEL: &str = "Qwen3-ASR-1.7B";
-const PIPELINE: &str = "qwen_meeting";
-const QWEN_PIPELINES: [&str; 2] = ["qwen_meeting", "english_qwen"];
+const ASR_MODEL: &str = "cohere-transcribe-2";
+const PIPELINE: &str = "cohere_meeting";
+/// Pipelines whose speakers come from the pinned Community-1 copy (`prepare_diar` + `diar`).
+const PINNED_SPEAKER_PIPELINES: [&str; 3] = ["cohere_meeting", "qwen_meeting", "english_qwen"];
+/// Audio sent to the server per request: long enough for context, short enough for progress.
+const PIECE_S: u64 = 300;
+/// The cut falls on the quietest 100 ms within the last seconds of a piece.
+const CUT_SEARCH_S: u64 = 20;
+const PIECE_TIMEOUT: Duration = Duration::from_secs(900);
+const PIECE_ATTEMPTS: u32 = 3;
+const RATE: u64 = ProcessDefaults::SAMPLE_RATE as u64;
 const MAX_SOURCES: usize = 8;
 pub(super) const MAX_SPEAKERS: u32 = 20;
 const SPEAKER_STAGE_LABEL: &str = "Riconoscimento degli interlocutori";
@@ -94,21 +109,15 @@ const fn stage(name: &'static str, weight: u32, label: &'static str) -> Stage {
     }
 }
 
-const ENGLISH_STAGES: [Stage; 6] = [
-    stage("prepare", 5, "Verifica dei modelli"),
-    stage("asr", 50, "Trascrizione della riunione · Qwen"),
-    stage("ctc", 12, "Allineamento delle parole · 1 di 2"),
-    stage("qwen", 15, "Allineamento delle parole · 2 di 2"),
-    stage("combine", 1, "Preparazione della revisione"),
-    stage("diar", 17, SPEAKER_STAGE_LABEL),
-];
-
-const MULTILINGUAL_STAGES: [Stage; 5] = [
-    stage("prepare", 5, "Verifica dei modelli"),
-    stage("asr", 50, "Trascrizione della riunione · Qwen"),
-    stage("qwen", 27, "Allineamento delle parole"),
-    stage("combine", 1, "Preparazione della revisione"),
-    stage("diar", 17, SPEAKER_STAGE_LABEL),
+/// `asr` runs on the CrispASR server, the others on the XPU worker.
+const MEETING_STAGES: [Stage; 3] = [
+    stage(
+        "asr",
+        70,
+        "Trascrizione della riunione · Cohere Transcribe 2",
+    ),
+    stage("prepare_diar", 5, "Preparazione audio"),
+    stage("diar", 25, SPEAKER_STAGE_LABEL),
 ];
 
 const SPEAKER_STAGES: [Stage; 2] = [
@@ -181,7 +190,7 @@ impl AppController {
         if self.is_shutting_down() {
             return Err("Chiusura in corso.".to_string());
         }
-        if self.qwen_status().busy {
+        if self.meeting_models_status().busy {
             return Err(
                 "Attendi o annulla la preparazione dei modelli delle riunioni.".to_string(),
             );
@@ -198,8 +207,20 @@ impl AppController {
         Ok(())
     }
 
+    /// Transcription needs the full model as well as the speaker model.
     fn require_meeting_models(&self) -> Result<(), String> {
-        let status = self.refresh_qwen_status();
+        if self
+            .refresh_meeting_models_status()
+            .transcription_model_missing
+        {
+            return Err(transcription_model_missing());
+        }
+        self.require_speaker_models()
+    }
+
+    /// Recomputing the speakers transcribes nothing: only the speaker model is needed.
+    fn require_speaker_models(&self) -> Result<(), String> {
+        let status = self.refresh_meeting_models_status();
         if !status.ready {
             return Err(if status.error.is_empty() {
                 "Prepara i modelli delle riunioni prima di avviare la riunione.".to_string()
@@ -730,44 +751,44 @@ impl AppController {
 
     async fn transcribe_meeting(&self, run: &MeetingRun, audio: &Path) -> Result<(), String> {
         self.set_meeting_status(run, "transcribing")?;
-        let stages: &[Stage] = if run.language == "en" {
-            &ENGLISH_STAGES
-        } else {
-            &MULTILINGUAL_STAGES
-        };
+        let speaker_models = self.diarization_models(PIPELINE)?;
         let work = self.meeting_work_dir()?;
-        self.run_stages(run, audio, stages, work.path(), None, true)
+        let (asr, speaker_stages) = MEETING_STAGES.split_at(1);
+        self.update_meeting(|r| r.processing_stage = asr[0].label.to_string());
+        let (segments, recognition) = self
+            .recognize_meeting(run, audio, work.path(), asr[0].weight)
             .await?;
-
-        let result = read_json(&work.path().join("final.json"))?;
-        let turns = Diarization::read(work.path())?;
-        let rows = result
-            .get("segments")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Risultato della trascrizione non valido".to_string())?;
-        let segments = parse_whisper_segments(rows);
         if segments.is_empty() {
             return Err("Il riconoscitore non ha prodotto segmenti timestampati".to_string());
         }
+        // The server leaves the GPU to the speaker model only once its lease is gone.
+        self.run_stages(
+            run,
+            audio,
+            speaker_stages,
+            work.path(),
+            Some(&speaker_models),
+            true,
+            asr[0].weight,
+        )
+        .await?;
+
+        let turns = Diarization::read(work.path())?;
         let text: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
         self.history.append_text(&run.id, &text.join("\n"))?;
         self.history.append_segments(&run.id, &segments)?;
-        if let Some(issues) = result.get("quality").and_then(Value::as_array)
-            && !issues.is_empty()
-        {
-            self.history.append_quality_issues(&run.id, issues)?;
-        }
         let stored = self
             .history
             .get_session(&run.id)
             .ok_or_else(|| "trascrizione riunione non trovata".to_string())?;
         let review = align_speakers(&stored.segments, &turns.exclusive, &turns.regular);
+        let base = read_json(&work.path().join("provenance.json")).ok();
         let provenance = provenance(
-            result.get("provenance"),
-            result.get("source_audit").cloned().unwrap_or(json!({})),
+            base.as_ref(),
+            json!({ "asr": recognition }),
             &turns,
             work.path(),
-            stages,
+            speaker_stages,
         );
         self.meetings
             .set_processing_pipeline(&run.id, PIPELINE, provenance)?;
@@ -789,7 +810,110 @@ impl AppController {
             .map_err(|e| e.to_string())
     }
 
-    /// Runs the stages under one engine lease, reporting weighted progress.
+    /// Transcribes the whole meeting with the full model, a few minutes of audio per request,
+    /// each cut at a quiet point. Progress fills the first `weight` percent.
+    async fn recognize_meeting(
+        &self,
+        run: &MeetingRun,
+        audio: &Path,
+        work: &Path,
+        weight: u32,
+    ) -> Result<(Vec<TranscriptSegment>, Value), String> {
+        let pcm_path = work.join("audio.pcm");
+        let total = decode_pcm(audio.to_path_buf(), pcm_path.clone(), &run.cancel).await?;
+        // VAD splits the text at pauses and keeps the silence out of the model.
+        let mut _user = self
+            .ensure_backend(Some(AsrModel::Full), true, false, true, &run.cancel)
+            .await?;
+        let started = Instant::now();
+        let mut file = File::open(&pcm_path).map_err(|e| e.to_string())?;
+        let mut segments: Vec<TranscriptSegment> = Vec::new();
+        let mut offset = 0u64;
+        let mut requests = 0u32;
+        while offset < total {
+            if run.cancel.is_cancelled() {
+                return Err("Operazione annullata".to_string());
+            }
+            let len = (PIECE_S * RATE).min(total - offset);
+            let mut pcm = vec![0u8; (len * 2) as usize];
+            file.seek(SeekFrom::Start(offset * 2))
+                .and_then(|_| file.read_exact(&mut pcm))
+                .map_err(|e| format!("Lettura audio fallita: {e}"))?;
+            let cut = if offset + len < total {
+                quiet_cut(&pcm, (len.saturating_sub(CUT_SEARCH_S * RATE)) as usize)
+            } else {
+                len as usize
+            };
+            pcm.truncate(cut * 2);
+            let wav = encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE);
+            // A transient failure must not throw away the pieces already done: a failed request
+            // is retried, a crashed engine is restarted, each a bounded number of times.
+            let (mut failures, mut restarts) = (0, 0);
+            let reply = loop {
+                requests += 1;
+                let reply = self
+                    .asr
+                    .transcribe(
+                        TranscribeRequest {
+                            wav: wav.clone(),
+                            language: &run.language,
+                            verbose: true,
+                            priority: InferencePriority::Batch,
+                            timeout: PIECE_TIMEOUT,
+                        },
+                        &run.cancel,
+                    )
+                    .await;
+                let e = match reply {
+                    Ok(reply) => break reply,
+                    Err(e) if run.cancel.is_cancelled() => return Err(e),
+                    Err(e) => e,
+                };
+                tracing::warn!("Tratto della riunione da ritentare: {e}");
+                // A killed server drops its connections just before it can be seen to exit.
+                tokio::time::sleep(Duration::from_secs_f64(
+                    ProcessDefaults::TRANSCRIBE_RETRY_DELAY_S,
+                ))
+                .await;
+                if self.asr.is_running() {
+                    failures += 1;
+                    if failures >= PIECE_ATTEMPTS {
+                        return Err(e);
+                    }
+                } else {
+                    restarts += 1;
+                    if restarts >= PIECE_ATTEMPTS {
+                        return Err(e);
+                    }
+                    _user = self
+                        .ensure_backend(Some(AsrModel::Full), true, false, true, &run.cancel)
+                        .await?;
+                }
+            };
+            let committed = segments.last().map_or(0.0, |s| s.end);
+            segments.extend(normalize_chunk_segments(
+                &parse_asr_segments(&reply.segments()),
+                offset as f64 / RATE as f64,
+                committed,
+            ));
+            offset += cut as u64;
+            let done = (offset as f64 / total as f64 * f64::from(weight)) as u32;
+            self.update_meeting(|r| r.progress = done.min(weight));
+        }
+        let recognition = json!({
+            "engine": "crispasr",
+            "model": ASR_MODEL,
+            "model_file": self.asr.loaded_model().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+            "language": run.language,
+            "vad": true,
+            "requests": requests,
+            "seconds": started.elapsed().as_secs_f64(),
+        });
+        Ok((segments, recognition))
+    }
+
+    /// Runs the XPU stages under one engine lease, reporting weighted progress after `base`.
+    #[allow(clippy::too_many_arguments)]
     async fn run_stages(
         &self,
         run: &MeetingRun,
@@ -798,11 +922,12 @@ impl AppController {
         work: &Path,
         diarization_models: Option<&Path>,
         store_status: bool,
+        base: u32,
     ) -> Result<(), String> {
         let _engine = self.acquire_engine().await?;
         locked(&self.meeting).engine_running = true;
         let logs = self.paths.cache_dir.join("logs");
-        let mut completed = 0;
+        let mut completed = base;
         for stage in stages {
             if run.cancel.is_cancelled() {
                 return Err("Operazione annullata".to_string());
@@ -821,10 +946,9 @@ impl AppController {
                     stage: stage.name,
                     source: audio,
                     work_dir: work,
-                    models_dir: &self.paths.english_models_dir,
+                    models_dir: &self.paths.meeting_models_dir,
                     diarization_models,
                     speakers: run.speakers,
-                    language: &run.language,
                     logs_dir: &logs,
                 },
                 &self.gpu_guard,
@@ -918,14 +1042,15 @@ impl AppController {
         Ok(())
     }
 
-    /// Meetings transcribed before Qwen keep their own diarization model, when it is installed.
+    /// Meetings older than the pinned pipelines keep their own diarization model, when it is
+    /// installed.
     fn diarization_models(&self, pipeline: &str) -> Result<PathBuf, String> {
         let legacy = &self.paths.diarization_models_dir;
-        if !QWEN_PIPELINES.contains(&pipeline) && legacy.join("community-1").is_dir() {
+        if !PINNED_SPEAKER_PIPELINES.contains(&pipeline) && legacy.join("community-1").is_dir() {
             return Ok(legacy.clone());
         }
-        self.require_meeting_models()?;
-        QwenManifest::load(&self.project_root, &self.paths.english_models_dir)?
+        self.require_speaker_models()?;
+        MeetingManifest::load(&self.project_root, &self.paths.meeting_models_dir)?
             .diarization_root()
             .ok_or_else(|| "Modello degli interlocutori non configurato.".to_string())
     }
@@ -937,20 +1062,20 @@ impl AppController {
         pipeline: &str,
         models: &Path,
     ) -> Result<(), String> {
-        let stages: &[Stage] = if QWEN_PIPELINES.contains(&pipeline) {
+        let stages: &[Stage] = if PINNED_SPEAKER_PIPELINES.contains(&pipeline) {
             &SPEAKER_STAGES
         } else {
             &LEGACY_SPEAKER_STAGES
         };
         let work = self.meeting_work_dir()?;
-        self.run_stages(run, audio, stages, work.path(), Some(models), false)
+        self.run_stages(run, audio, stages, work.path(), Some(models), false, 0)
             .await?;
         let turns = Diarization::read(work.path())?;
         let meeting = self
             .meetings
             .get(&run.id)
             .ok_or_else(|| "Riunione non trovata.".to_string())?;
-        if QWEN_PIPELINES.contains(&pipeline) {
+        if PINNED_SPEAKER_PIPELINES.contains(&pipeline) {
             let mut stored = meeting
                 .metadata
                 .processing_pipeline
@@ -1155,6 +1280,29 @@ impl Diarization {
     }
 }
 
+pub(super) fn transcription_model_missing() -> String {
+    format!(
+        "Scarica {} in Impostazioni prima di avviare la riunione.",
+        AsrModel::Full.label()
+    )
+}
+
+/// Sample index of the quietest 100 ms frame at or after `from` (the end of the piece if
+/// none): a cut there never splits a word.
+fn quiet_cut(pcm16: &[u8], from: usize) -> usize {
+    const FRAME: usize = (RATE / 10) as usize;
+    let samples = pcm16.len() / 2;
+    let energy = |start: usize| -> u64 {
+        (start..start + FRAME)
+            .map(|i| i64::from(i16::from_le_bytes([pcm16[2 * i], pcm16[2 * i + 1]])).unsigned_abs())
+            .sum()
+    };
+    (from..samples.saturating_sub(FRAME))
+        .step_by(FRAME)
+        .min_by_key(|&start| energy(start))
+        .map_or(samples, |start| start + FRAME / 2)
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let raw = fs::read_to_string(path).map_err(|e| format!("{name} non leggibile: {e}"))?;
@@ -1325,13 +1473,33 @@ mod tests {
     }
 
     #[test]
+    fn pieces_are_cut_in_the_quietest_frame() {
+        let rate = RATE as usize;
+        let mut pcm = Vec::new();
+        for i in 0..10 * rate {
+            // Loud everywhere except 7.0–7.3 s.
+            let quiet = (7 * rate..7 * rate + 3 * rate / 10).contains(&i);
+            let sample: i16 = if quiet {
+                0
+            } else if i % 2 == 0 {
+                8000
+            } else {
+                -8000
+            };
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let cut = quiet_cut(&pcm, 5 * rate);
+        assert!((7 * rate..7 * rate + 3 * rate / 10).contains(&cut), "{cut}");
+        assert_eq!(
+            quiet_cut(&pcm[..100], 0),
+            50,
+            "too short: the end of the piece"
+        );
+    }
+
+    #[test]
     fn stage_weights_cover_the_whole_progress_bar() {
-        for stages in [
-            &ENGLISH_STAGES[..],
-            &MULTILINGUAL_STAGES,
-            &SPEAKER_STAGES,
-            &LEGACY_SPEAKER_STAGES,
-        ] {
+        for stages in [&MEETING_STAGES[..], &SPEAKER_STAGES, &LEGACY_SPEAKER_STAGES] {
             assert_eq!(stages.iter().map(|s| s.weight).sum::<u32>(), 100);
         }
     }

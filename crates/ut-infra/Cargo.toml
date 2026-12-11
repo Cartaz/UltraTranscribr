@@ -23,3 +23,6 @@ tracing.workspace = true
 ut-core = { path = "../ut-core" }
 uuid.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

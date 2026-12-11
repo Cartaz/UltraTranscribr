@@ -3,7 +3,7 @@
 use iced::widget::{Column, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Font, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles};
-use ut_core::languages::{LANGUAGES, language_name, source_name, status_name};
+use ut_core::languages::{language_name, source_name, status_name, transcription_languages};
 use ut_infra::controller::LiveSessionSnapshot;
 
 use crate::state::{AppState, ChoiceItem, Message};
@@ -19,7 +19,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .find(|c| c.value == state.live_input)
         .cloned();
 
-    let lang_options: Vec<ChoiceItem> = LANGUAGES
+    let lang_options: Vec<ChoiceItem> = transcription_languages()
         .iter()
         .map(|l| ChoiceItem::new(l.code, l.label))
         .collect();

@@ -8,17 +8,17 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use ut_core::audio_math::{pcm_f32_to_i16_le, rms_f32};
-use ut_core::constants::{DictationDefaults, ProcessDefaults};
+use ut_core::constants::{AsrModel, DictationDefaults, ProcessDefaults};
 use ut_core::dictation_metrics::DictationMetricsTracker;
 use ut_core::dictation_stability::{StablePrefixCommitter, StablePrefixUpdate};
 use ut_core::inference_scheduler::InferencePriority;
 use ut_core::settings::Settings;
 
-use super::live::{CAPTURE_RATE, tail_chars};
+use super::live::CAPTURE_RATE;
 use super::{AppController, locked};
+use crate::asr::{TranscribeRequest, encode_pcm16_to_wav};
 use crate::audio::PulseCaptureHandle;
 use crate::buffer_manager::BufferManager;
-use crate::whisper::{TranscribeRequest, encode_pcm16_to_wav};
 
 const RATE: usize = ProcessDefaults::SAMPLE_RATE as usize;
 const WINDOW: usize = samples(DictationDefaults::WINDOW_MS);
@@ -244,16 +244,15 @@ impl AppController {
     async fn dictate(self: &Arc<Self>, session: &Arc<DictationSession>) -> Result<(), String> {
         let cfg = &session.settings;
         // Taken before looking at the server: nobody stops it while the microphone opens.
-        let _user = self.whisper.acquire_user();
+        let _user = self.asr.acquire_user();
         // A download takes minutes: what is said meanwhile would be typed long after.
-        let missing_model = self
-            .whisper_models
-            .cached_model_path(&cfg.model_size)
-            .is_none()
-            || (cfg.vad_filter && self.whisper_models.cached_vad_path().is_none());
-        if missing_model && !self.whisper.is_external() && !self.whisper.is_running() {
+        let missing_model = AsrModel::ALL
+            .iter()
+            .all(|m| self.asr_models.cached_model_path(m.id()).is_none())
+            || (cfg.vad_filter && self.asr_models.cached_vad_path().is_none());
+        if missing_model && !self.asr.is_external() && !self.asr.is_running() {
             let prepared = self
-                .ensure_backend(cfg, cfg.vad_filter, true, false, &session.stopping)
+                .ensure_backend(None, cfg.vad_filter, true, false, &session.stopping)
                 .await;
             if session.stopping.is_cancelled() {
                 return Ok(());
@@ -274,7 +273,7 @@ impl AppController {
         // A running server is used as it is (restarting it would hit a Live session), and a
         // warm-up would only delay the first real request.
         let cancel = session.abort.child_token();
-        let engine = self.ensure_backend(cfg, cfg.vad_filter, true, false, &cancel);
+        let engine = self.ensure_backend(None, cfg.vad_filter, true, false, &cancel);
         if wait_engine(session, &cancel, engine).await?.is_none() {
             return Ok(());
         }
@@ -389,17 +388,12 @@ impl AppController {
         }
         let mut pcm = Vec::with_capacity(window.audio.len() * 2);
         pcm_f32_to_i16_le(&window.audio, &mut pcm);
-        let prompt = tail_chars(
-            &window.committer.context_text(),
-            DictationDefaults::PROMPT_CHARS,
-        );
         let reply = self
-            .whisper
+            .asr
             .transcribe(
                 TranscribeRequest {
                     wav: encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE),
                     language: &session.settings.language,
-                    prompt: (!prompt.is_empty()).then_some(prompt.as_str()),
                     verbose: true,
                     priority: InferencePriority::Interactive,
                     timeout: Duration::from_secs_f64(DictationDefaults::REQUEST_TIMEOUT_S),
@@ -544,17 +538,10 @@ impl DictationWindow {
         updates
     }
 
-    /// Commits the window up to a Whisper segment boundary (which falls between words) and keeps
+    /// Commits the window up to a segment boundary (which falls between words) and keeps
     /// the rest as the beginning of the next segment.
     fn close_segment(&mut self, text: &str, segments: &[Value]) -> Option<StablePrefixUpdate> {
-        let timed: Vec<(usize, &str)> = segments
-            .iter()
-            .map(|s| {
-                let end = s.get("end").and_then(Value::as_f64)?;
-                let text = s.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                Some(((end.max(0.0) * RATE as f64) as usize, text))
-            })
-            .collect::<Option<_>>()?;
+        let timed = timed_spans(segments)?;
         let boundary = timed
             .iter()
             .take(timed.len().saturating_sub(1)) // the last one may still be growing
@@ -562,12 +549,12 @@ impl DictationWindow {
             .rfind(|end| (MIN_AUDIO..self.audio.len()).contains(end));
         let (boundary, head) = match boundary {
             Some(boundary) => {
-                let head: Vec<&str> = timed
+                let head: String = timed
                     .iter()
                     .filter(|(end, _)| *end <= boundary)
-                    .map(|(_, text)| *text)
+                    .map(|(_, text)| text.as_str())
                     .collect();
-                (boundary, head.join(" "))
+                (boundary, head.trim().to_string())
             }
             // No pause in ~30 s: close it all.
             None if self.audio.len() >= HARD_CAP => (self.audio.len(), text.to_string()),
@@ -579,6 +566,80 @@ impl DictationWindow {
         self.has_new_audio = !self.audio.is_empty();
         Some(update)
     }
+}
+
+/// Pause between two words that may close a segment.
+const WORD_PAUSE_S: f64 = 0.3;
+
+/// End sample and text of every span the window may be closed after: each segment, split
+/// further at the pauses between its words. Without VAD a whole request is one segment.
+/// Concatenated, the texts give back the transcript: a segment starts with a space, a span
+/// inside it keeps the engine's spacing and ends only where the text has a space.
+fn timed_spans(segments: &[Value]) -> Option<Vec<(usize, String)>> {
+    let sample = |seconds: f64| (seconds.max(0.0) * RATE as f64) as usize;
+    let mut spans = Vec::new();
+    for segment in segments {
+        let end = segment.get("end").and_then(Value::as_f64)?;
+        let words: Vec<(f64, f64, &str)> = segment
+            .get("words")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                Some((
+                    w.get("start")?.as_f64()?,
+                    w.get("end")?.as_f64()?,
+                    w.get("word")?.as_str()?.trim(),
+                ))
+            })
+            .collect();
+        let text = segment.get("text").and_then(Value::as_str).unwrap_or("");
+        // The text keeps the engine's own spacing (none between Chinese or Japanese words):
+        // each span is cut out of it after the last of its words.
+        let Some(word_ends) = word_offsets(text, &words) else {
+            spans.push((sample(end), format!(" {}", text.trim())));
+            continue;
+        };
+        let mut from = 0;
+        for (i, (_, word_end, _)) in words.iter().enumerate() {
+            let next_start = words.get(i + 1).map(|w| w.0);
+            // Committed text is compared word by word, split at spaces: a cut where the text
+            // has none (Chinese, Japanese) would split one of its words and repeat it.
+            let spaced = text[word_ends[i]..].starts_with(char::is_whitespace);
+            if next_start.is_none_or(|start| start - word_end >= WORD_PAUSE_S && spaced) {
+                let to = if next_start.is_none() {
+                    text.len()
+                } else {
+                    word_ends[i]
+                };
+                let span = &text[from..to];
+                let span = if from == 0 {
+                    format!(" {}", span.trim())
+                } else {
+                    span.trim_end().to_string()
+                };
+                spans.push((sample(*word_end), span));
+                from = to;
+            }
+        }
+    }
+    Some(spans)
+}
+
+/// Byte offset in `text` just after each word, found in order; `None` if one is missing.
+fn word_offsets(text: &str, words: &[(f64, f64, &str)]) -> Option<Vec<usize>> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut at = 0;
+    words
+        .iter()
+        .map(|(_, _, word)| {
+            let start = at + text[at..].find(word)?;
+            at = start + word.len();
+            Some(at)
+        })
+        .collect()
 }
 
 fn voiced_frames(audio: &[f32]) -> impl Iterator<Item = usize> + '_ {
@@ -731,6 +792,82 @@ mod tests {
         assert_eq!(w.audio.len(), RATE * 6);
         assert_eq!(w.committer.committed_text(), "prima frase seconda frase");
         assert!(w.has_new_audio);
+    }
+
+    #[test]
+    fn a_single_segment_is_cut_at_a_pause_between_words() {
+        let mut w = DictationWindow::default();
+        w.append(&voice(26.0));
+        let word =
+            |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
+        let one = [
+            json!({"end": 26.0, "text": "prima frase. seconda", "words": [
+                word("prima", 1.0, 5.0),
+                word("frase.", 5.1, 12.0),
+                word("seconda", 13.0, 26.0),
+            ]}),
+        ];
+        w.accept("prima frase. seconda", &one, false);
+        assert_eq!(w.committer.committed_text(), "prima frase.");
+        assert_eq!(w.audio.len(), RATE * 14);
+    }
+
+    #[test]
+    fn chinese_is_closed_without_spaces_or_repetitions() {
+        let mut w = DictationWindow::default();
+        w.append(&voice(26.0));
+        let word =
+            |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
+        let one = [json!({"end": 26.0, "text": "你好世界", "words": [
+            word("你好", 1.0, 12.0),
+            word("世界", 13.0, 26.0),
+        ]})];
+        w.accept("你好世界", &one, false);
+        assert_eq!(
+            w.audio.len(),
+            RATE * 26,
+            "no cut inside a word of the committer"
+        );
+        w.append(&voice(3.5));
+        w.accept("你好世界", &one, false);
+        assert!(w.audio.is_empty());
+        assert_eq!(w.committer.committed_text(), "你好世界");
+    }
+
+    #[test]
+    fn spans_keep_the_spacing_of_the_text() {
+        let word =
+            |word: &str, start: f64, end: f64| json!({"word": word, "start": start, "end": end});
+        let segment =
+            |text: &str, words: Vec<Value>| json!({"end": 4.0, "text": text, "words": words});
+        let zh = segment(
+            "你好世界",
+            vec![word("你好", 0.0, 1.0), word("世界", 2.0, 4.0)],
+        );
+        assert_eq!(
+            timed_spans(&[zh]).unwrap(),
+            vec![(4 * RATE, " 你好世界".to_string())]
+        );
+        let it = segment(
+            "prima frase. seconda",
+            vec![
+                word("prima", 0.0, 0.5),
+                word("frase.", 0.6, 1.0),
+                word("seconda", 2.0, 4.0),
+            ],
+        );
+        assert_eq!(
+            timed_spans(&[it]).unwrap(),
+            vec![
+                (RATE, " prima frase.".to_string()),
+                (4 * RATE, " seconda".to_string())
+            ]
+        );
+        let unmatched = segment("altro testo", vec![word("parola", 0.0, 1.0)]);
+        assert_eq!(
+            timed_spans(&[unmatched]).unwrap(),
+            vec![(4 * RATE, " altro testo".to_string())]
+        );
     }
 
     #[test]

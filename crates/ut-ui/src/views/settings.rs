@@ -1,9 +1,10 @@
-//! Settings: normal and advanced tabs, Whisper model, save.
+//! Settings: normal and advanced tabs, Cohere Transcribe 2 models, save.
 
 use iced::widget::{Column, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Padding};
 use suite_ui::{ThemeTokens, neu_inset, styles};
-use ut_core::languages::LANGUAGES;
+use ut_core::constants::AsrModel;
+use ut_core::languages::transcription_languages;
 
 use crate::state::{
     AppState, ChoiceItem, ConfirmAction, Message, SettingChoice, SettingText, SettingToggle,
@@ -76,7 +77,7 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
     let s = &state.settings_draft;
 
     // Row 0: Riconoscimento card (left half matching SettingsPage.qml geometry)
-    let lang_opts: Vec<ChoiceItem> = LANGUAGES
+    let lang_opts: Vec<ChoiceItem> = transcription_languages()
         .iter()
         .map(|opt| ChoiceItem::new(opt.code, opt.label))
         .collect();
@@ -112,8 +113,8 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
             ),
             row![
                 column![
-                    field_label("Modello Whisper"),
-                    locked_field("Whisper Large v3")
+                    field_label("Modelli"),
+                    locked_field("Cohere Transcribe 2 · Nano e 2B")
                 ]
                 .spacing(5)
                 .width(Length::FillPortion(1)),
@@ -134,7 +135,7 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
             .width(Length::Fill),
             neu_toggle(
                 "VAD",
-                Some("Rilevamento del parlato per Live e File con Whisper."),
+                Some("Rilevamento del parlato per Live, File e Dettatura."),
                 s.vad_filter,
                 (!busy).then_some(Message::Settings(SettingsMsg::Toggle(
                     SettingToggle::Vad,
@@ -153,9 +154,11 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
     .spacing(18)
     .width(Length::Fill);
 
-    // Row 1: Whisper Large v3 model manager card (full width)
+    // Row 1: Cohere Transcribe 2 model manager card (full width)
     let mut model_rows = Column::new().spacing(10).width(Length::Fill);
-    for m in &state.whisper_models {
+    for m in &state.asr_models {
+        let name =
+            AsrModel::from_id(&m.model).map_or_else(|| m.model.clone(), |a| a.label().to_string());
         let operation = state
             .model_operation
             .as_ref()
@@ -199,8 +202,8 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
                 false,
                 (!busy).then(|| {
                     Message::AskConfirm(
-                        "Eliminare Whisper Large v3 dal disco?".to_string(),
-                        ConfirmAction::DeleteWhisperModel(m.model.clone()),
+                        format!("Eliminare {name} dal disco?"),
+                        ConfirmAction::DeleteAsrModel(m.model.clone()),
                     )
                 }),
             )
@@ -221,7 +224,7 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
         let item = neu_inset(
             row![
                 column![
-                    text("Whisper Large v3")
+                    text(name.clone())
                         .size(14)
                         .font(FONT_BOLD)
                         .color(ThemeTokens::TEXT),
@@ -261,7 +264,7 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
         column![
             card_head(
                 None,
-                "Whisper Large v3",
+                "Cohere Transcribe 2",
                 vec![neu_btn(
                     "Aggiorna",
                     false,
@@ -270,7 +273,9 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
                     Some(Message::Settings(SettingsMsg::RefreshModels)),
                 )],
             ),
-            help_text("Live, File e Dettatura: Whisper Large v3. Riunioni: Qwen e Community-1."),
+            help_text(
+                "Dettatura: Nano, sempre pronto. Live, File e Riunioni: 2B, che prende il posto di Nano fino alla fine dell’attività. Interlocutori delle riunioni: Community-1.",
+            ),
             model_rows,
         ]
         .spacing(10)
@@ -385,12 +390,12 @@ fn view_normal_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
 fn view_advanced_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
     let s = &state.settings_draft;
 
-    // Top-left: Regolazioni Whisper
+    // Top-left: engine tuning
     let tuning_card = card(
         column![
             card_head(
                 None,
-                "Regolazioni Whisper",
+                "Regolazioni del motore",
                 vec![neu_btn(
                     "Ripristina",
                     false,
@@ -544,16 +549,16 @@ fn view_advanced_tab(state: &AppState, busy: bool) -> Element<'_, Message> {
             .spacing(13)
             .width(Length::Fill),
             neu_toggle(
-                "Precarica modello",
-                Some("Avvia il modello installato selezionato all’apertura."),
-                s.preload_model,
+                "Nano sempre pronto",
+                Some("Carica Nano all’apertura e dopo Live, File e Riunioni, per dettare subito."),
+                s.preload_nano,
                 (!busy).then_some(Message::Settings(SettingsMsg::Toggle(
-                    SettingToggle::Preload,
-                    !s.preload_model
+                    SettingToggle::PreloadNano,
+                    !s.preload_nano
                 ))),
             ),
             help_text(
-                "Porta e istanze vengono applicate al prossimo caricamento di Whisper. Il precaricamento agisce all’apertura del programma. Uso GPU e precisione sono gestiti dal motore e dal modello.",
+                "Porta e istanze vengono applicate al prossimo caricamento del motore di trascrizione. Uso GPU e precisione sono gestiti dal motore e dal modello.",
             ),
         ]
         .spacing(10)

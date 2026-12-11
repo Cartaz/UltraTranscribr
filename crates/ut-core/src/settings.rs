@@ -6,17 +6,11 @@ use serde_json::Value;
 
 use crate::constants::{ProcessDefaults, SyclDefaults, UiConstraints};
 
+/// The languages of Cohere Transcribe 2, plus automatic detection.
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
-    "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
-    "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn",
-    "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw", "gl", "mr", "pa", "si",
-    "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo",
-    "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln",
-    "ha", "ba", "jw", "su", "yue", "auto",
+    "it", "en", "fr", "de", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar", "auto",
 ];
 
-pub const MANAGED_MODEL_CHOICES: &[&str] = &["large-v3", "large-v3-turbo", "medium"];
 pub const AUDIO_SOURCE_CHOICES: &[&str] = &["system", "application", "microphone"];
 pub const DICTATION_ACTIVATION_CHOICES: &[&str] = &["push_to_talk", "toggle"];
 pub const DICTATION_INSERTION_CHOICES: &[&str] = &["live", "final"];
@@ -71,7 +65,6 @@ pub struct Settings {
     pub chunk_ms: u32,
     pub dtype: String,
 
-    pub model_size: String,
     pub device: String,
     pub language: String,
     pub audio_source: String,
@@ -88,7 +81,8 @@ pub struct Settings {
 
     pub server_port: u16,
     pub backend_instances: u32,
-    pub preload_model: bool,
+    /// Keeps Cohere Transcribe 2 Nano loaded from startup, ready for Dictation.
+    pub preload_nano: bool,
 
     pub dictation_activation_mode: String,
     pub dictation_insertion_mode: String,
@@ -105,7 +99,6 @@ impl Default for Settings {
             channels: ProcessDefaults::CHANNELS,
             chunk_ms: ProcessDefaults::CHUNK_MS,
             dtype: ProcessDefaults::DTYPE.to_string(),
-            model_size: ProcessDefaults::MODEL_SIZE.to_string(),
             device: "sycl".to_string(),
             language: ProcessDefaults::LANGUAGE.to_string(),
             audio_source: "system".to_string(),
@@ -120,7 +113,7 @@ impl Default for Settings {
             sink_search_keyword: ProcessDefaults::SINK_SEARCH_KEYWORD.to_string(),
             server_port: SyclDefaults::PORT,
             backend_instances: 1,
-            preload_model: false,
+            preload_nano: true,
             dictation_activation_mode: "push_to_talk".to_string(),
             dictation_insertion_mode: "live".to_string(),
             window_x: None,
@@ -137,8 +130,7 @@ impl Settings {
     }
 
     pub fn backend_restart_required(&self, other: &Self) -> bool {
-        self.model_size != other.model_size
-            || self.beam_size != other.beam_size
+        self.beam_size != other.beam_size
             || self.vad_filter != other.vad_filter
             || self.vad_min_silence_ms != other.vad_min_silence_ms
             || self.server_port != other.server_port
@@ -206,9 +198,6 @@ impl Settings {
                 UiConstraints::MIN_WINDOW_HEIGHT
             ));
         }
-        if !MANAGED_MODEL_CHOICES.contains(&self.model_size.as_str()) {
-            errors.push(format!("model_size non valido: {}", self.model_size));
-        }
         if !AUDIO_SOURCE_CHOICES.contains(&self.audio_source.as_str()) {
             errors.push(format!("audio_source non valido: {}", self.audio_source));
         }
@@ -265,14 +254,6 @@ impl Settings {
             } else if AUDIO_SOURCE_CHOICES.contains(&v) {
                 s.audio_source = v.to_string();
             }
-        }
-        if let Some(v) = map.get("model_size").and_then(|v| v.as_str()) {
-            // Python Settings.load() migrates any non-large-v3 model to large-v3.
-            s.model_size = if v == ProcessDefaults::MODEL_SIZE {
-                v.to_string()
-            } else {
-                ProcessDefaults::MODEL_SIZE.to_string()
-            };
         }
         if let Some(v) = map.get("beam_size").and_then(strict_u32)
             && (1..=64).contains(&v)
@@ -341,8 +322,9 @@ impl Settings {
         if (s.server_port as u32) + s.backend_instances.saturating_sub(1) > 65_535 {
             s.backend_instances = 1;
         }
-        if let Some(v) = map.get("preload_model").and_then(|v| v.as_bool()) {
-            s.preload_model = v;
+        // `preload_model` (the Whisper preload) is deliberately not migrated: Nano is on by default.
+        if let Some(v) = map.get("preload_nano").and_then(|v| v.as_bool()) {
+            s.preload_nano = v;
         }
         if let Some(v) = map
             .get("dictation_activation_mode")
@@ -376,7 +358,6 @@ impl Settings {
         let def = Self::default();
         match section {
             "recognition" => {
-                self.model_size = def.model_size;
                 self.language = def.language;
                 self.audio_source = def.audio_source;
                 self.vad_filter = def.vad_filter;
@@ -403,7 +384,7 @@ impl Settings {
             "backend" => {
                 self.server_port = def.server_port;
                 self.backend_instances = def.backend_instances;
-                self.preload_model = def.preload_model;
+                self.preload_nano = def.preload_nano;
             }
             _ => {}
         }
@@ -443,7 +424,7 @@ mod tests {
         assert_eq!(s.sample_rate, 16_000);
         assert_eq!(s.channels, 1);
         assert_eq!(s.chunk_ms, 3_000);
-        assert_eq!(s.model_size, "large-v3");
+        assert!(s.preload_nano);
         assert_eq!(s.device, "sycl");
         assert_eq!(s.language, "en");
         assert_eq!(s.audio_source, "system");
@@ -452,19 +433,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hidden_model_on_validate() {
-        let s = Settings {
-            model_size: "tiny".to_string(),
-            ..Default::default()
-        };
-        let err = s.validate().unwrap_err();
-        assert!(err.0.contains("model_size non valido"));
+    fn only_cohere_languages_are_accepted() {
+        assert_eq!(normalize_language("IT").unwrap(), "it");
+        assert_eq!(normalize_language("pt-BR").unwrap(), "pt");
+        assert_eq!(normalize_language("auto").unwrap(), "auto");
+        assert!(normalize_language("ru").is_err());
+        let loaded = Settings::from_json_str(r#"{"language":"ru"}"#);
+        assert_eq!(loaded.language, Settings::default().language);
     }
 
     #[test]
-    fn load_migrates_legacy_model_and_firefox_source_preserving_other_fields() {
+    fn load_drops_whisper_fields_and_migrates_firefox_source_preserving_other_fields() {
         let raw = r#"{
             "model_size": "tiny",
+            "preload_model": false,
             "audio_source": "firefox",
             "sink_search_keyword": "Firefox",
             "language": "it",
@@ -474,7 +456,10 @@ mod tests {
             "window_x": true
         }"#;
         let loaded = Settings::from_json_str(raw);
-        assert_eq!(loaded.model_size, "large-v3");
+        assert!(
+            loaded.preload_nano,
+            "the Whisper preload choice does not carry over"
+        );
         assert_eq!(loaded.audio_source, "system");
         assert_eq!(loaded.sink_search_keyword, "");
         assert_eq!(loaded.language, "it");

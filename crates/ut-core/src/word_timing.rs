@@ -22,7 +22,7 @@ pub struct LexicalWord {
     pub probability: Option<f64>,
 }
 
-/// Decodes timing formats supported by whisper.cpp / server adapters:
+/// Decodes timing formats produced by the transcription server and older adapters:
 /// `start`/`end` (seconds), `t0`/`t1` (centiseconds), or `offsets.from`/`offsets.to` (ms).
 pub fn segment_interval_json(raw: &Value) -> Option<(f64, f64)> {
     let obj = raw.as_object()?;

@@ -19,7 +19,7 @@ pub struct AppPaths {
     pub cache_dir: PathBuf,
     pub models_dir: PathBuf,
     pub diarization_models_dir: PathBuf,
-    pub english_models_dir: PathBuf,
+    pub meeting_models_dir: PathBuf,
     pub audio_routes_path: PathBuf,
 }
 
@@ -40,7 +40,7 @@ impl AppPaths {
             dictation_metrics_path: data_dir.join(AppMeta::DICTATION_METRICS_FILENAME),
             models_dir: cache_dir.join("models").join("gguf"),
             diarization_models_dir: cache_dir.join("models").join("diarization"),
-            english_models_dir: cache_dir.join("models").join("english"),
+            meeting_models_dir: cache_dir.join("models").join("english"),
             audio_routes_path: cache_dir.join("audio_routes.json"),
             config_dir,
             data_dir,
@@ -66,10 +66,10 @@ impl AppPaths {
         Ok(())
     }
 
-    /// Directory holding `core/qwen_worker.py` and the `.venv` with the native runtimes.
+    /// Directory holding `core/xpu_worker.py` and the `.venv` with the native runtimes.
     /// Never the current directory: its Python code would be executed.
     pub fn discover_project_root() -> PathBuf {
-        let is_root = |dir: &Path| dir.join("core").join("qwen_worker.py").is_file();
+        let is_root = |dir: &Path| dir.join("core").join("xpu_worker.py").is_file();
         let explicit = std::env::var_os("ULTRATRANSCRIBR_ROOT").map(PathBuf::from);
         if let Some(dir) = explicit.filter(|d| d.is_dir()) {
             return dir;

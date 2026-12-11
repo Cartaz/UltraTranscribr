@@ -1277,7 +1277,7 @@ mod tests {
         let ctrl = AppController::new(paths, root.to_path_buf());
         let id = ctrl
             .meetings
-            .create("Qwen3-ASR-1.7B", "it", "file", "a.wav", "file", 2)
+            .create("cohere-transcribe-2", "it", "file", "a.wav", "file", 2)
             .unwrap();
         let segments = (0..rows)
             .map(|i| segment(i, &format!("Intervento {i}")))

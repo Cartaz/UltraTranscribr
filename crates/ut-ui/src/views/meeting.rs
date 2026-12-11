@@ -233,7 +233,9 @@ fn view_acquisition_card(state: &AppState) -> Element<'_, Message> {
         .spacing(12),
     );
 
-    let engine_ready = !state.settings_dirty && state.qwen.ready;
+    let engine_ready = !state.settings_dirty
+        && state.meeting_models.ready
+        && !state.meeting_models.transcription_model_missing;
     let can_start = if state.meeting_from_file {
         // A running queue accepts more recordings.
         engine_ready
@@ -496,31 +498,37 @@ fn view_draft(state: &AppState, index: usize) -> Element<'_, Message> {
 }
 
 fn view_engine(state: &AppState, busy: bool) -> Element<'_, Message> {
-    let qwen = &state.qwen;
+    let speakers = &state.meeting_models;
     let mut col = column![
         field_label("Motore riunioni"),
-        locked_field("Qwen · Riunioni")
+        locked_field("Cohere Transcribe 2 · Community-1")
     ]
     .spacing(6);
-    if !qwen.error.is_empty() {
-        col = col.push(accent_help(qwen.error.clone()));
-    } else if !qwen.ready && !qwen.busy {
+    if speakers.transcription_model_missing {
+        col = col.push(accent_help(
+            "Scarica Cohere Transcribe 2 (4,3 GB) in Impostazioni per trascrivere le riunioni."
+                .to_string(),
+        ));
+    }
+    if !speakers.error.is_empty() {
+        col = col.push(accent_help(speakers.error.clone()));
+    } else if !speakers.ready && !speakers.busy {
         col = col.push(help_text(format!(
-            "Il motore riunioni richiede circa {:.1} GB di modelli locali.",
-            qwen.download_gb
+            "Il riconoscimento dei parlanti richiede circa {} MB di modelli locali.",
+            speakers.download_mb
         )));
     }
-    if qwen.busy {
-        col = col.push(neu_progress(qwen.progress)).push(neu_btn(
+    if speakers.busy {
+        col = col.push(neu_progress(speakers.progress)).push(neu_btn(
             "Annulla preparazione",
             false,
             true,
             false,
-            Some(Message::QwenCancel),
+            Some(Message::MeetingModelsCancel),
         ));
     } else {
         col = col.push(neu_btn(
-            if qwen.ready {
+            if speakers.ready {
                 "Verifica modelli riunioni"
             } else {
                 "Prepara modelli riunioni"
@@ -528,7 +536,7 @@ fn view_engine(state: &AppState, busy: bool) -> Element<'_, Message> {
             false,
             false,
             false,
-            (!busy && qwen.dependencies_ready).then_some(Message::QwenPrepare),
+            (!busy && speakers.dependencies_ready).then_some(Message::MeetingModelsPrepare),
         ));
     }
     col.into()

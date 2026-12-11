@@ -1,8 +1,10 @@
-//! SYCL `whisper-server` pool and cancellable `/inference` client.
+//! SYCL CrispASR server pool (Cohere Transcribe 2) and its cancellable transcription client.
 //!
 //! One scheduler arbitrates every request across the pool (dictation > Live > batch, with aging).
-//! VAD is a per-launch server option, so changing it restarts the pool.
+//! The model and VAD are per-launch server options, so changing them restarts the pool.
+//! Closing the HTTP connection cancels a request inside the server.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,19 +15,21 @@ use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 use suite_process::{OwnedProcess, ProcessSpawner, SpawnSpec};
 use tokio_util::sync::CancellationToken;
-use ut_core::constants::{DictationDefaults, SyclDefaults, WhisperServerDefaults};
+use ut_core::constants::{AsrServerDefaults, DictationDefaults, SyclDefaults};
 use ut_core::inference_scheduler::{InferencePriority, InferenceScheduler};
 use ut_core::settings::Settings;
 
-use crate::sycl_env::build_whisper_sycl_env;
+use crate::sycl_env::build_asr_sycl_env;
 
+/// OpenAI-compatible endpoint: its verbose JSON carries seconds and word timestamps.
+const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 const LOG_TAIL_BYTES: u64 = 16 * 1024;
 const WARMUP_SAMPLES: usize = 32_000;
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Locates the bundled server: explicit install dir, project tree, then `PATH`.
-pub fn find_whisper_server(project_root: &Path) -> Option<PathBuf> {
-    let name = WhisperServerDefaults::SERVER_BINARY_NAME;
+/// Locates the bundled CrispASR program: explicit install dir, project tree, then `PATH`.
+pub fn find_asr_server(project_root: &Path) -> Option<PathBuf> {
+    let name = AsrServerDefaults::SERVER_BINARY_NAME;
     let mut candidates = vec![
         project_root.join(".venv/bin").join(name),
         project_root.join("libexec").join(name),
@@ -46,17 +50,17 @@ pub fn find_whisper_server(project_root: &Path) -> Option<PathBuf> {
 
 /// Verifies that the binary links SYCL and actually loads with the runtime environment.
 pub(crate) fn verify_sycl_binary(binary: &Path, project_root: &Path) -> Result<(), String> {
-    let env = build_whisper_sycl_env(project_root);
+    let env = build_asr_sycl_env(project_root);
     let linked = Command::new("ldd")
         .arg(binary)
         .envs(&env)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("Impossibile verificare whisper-server: {e}"))?;
+        .map_err(|e| format!("Impossibile verificare CrispASR: {e}"))?;
     let text = String::from_utf8_lossy(&linked.stdout);
     if !text.contains("libggml-sycl") && !text.contains("libsycl") {
         return Err(format!(
-            "whisper-server non compilato con SYCL: {}",
+            "CrispASR non compilato con SYCL: {}",
             binary.display()
         ));
     }
@@ -85,11 +89,13 @@ impl Pool {
 }
 
 /// What a caller needs the pool to be running with.
+#[derive(Clone)]
 pub struct LaunchRequest {
     pub model_path: PathBuf,
     /// `Some` enables VAD with that model.
     pub vad_model_path: Option<PathBuf>,
-    /// Accept whatever mode the running server has (dictation, or a File next to it).
+    /// Accept whatever VAD mode the running server has (dictation, or a File next to it).
+    /// The model must match anyway.
     pub preserve_running_mode: bool,
     pub warm_up: bool,
 }
@@ -97,7 +103,6 @@ pub struct LaunchRequest {
 pub struct TranscribeRequest<'a> {
     pub wav: Vec<u8>,
     pub language: &'a str,
-    pub prompt: Option<&'a str>,
     pub verbose: bool,
     pub priority: InferencePriority,
     pub timeout: Duration,
@@ -123,16 +128,53 @@ impl Transcription {
     }
 }
 
-/// Counts a subsystem using the server; the XPU workers never stop it under an active user.
-pub struct WhisperUser(Arc<AtomicUsize>);
+/// Why the pool could not be brought to the requested state.
+#[derive(Debug)]
+pub enum AsrError {
+    /// Someone else is using a server with another model or VAD mode.
+    InUse,
+    Failed(String),
+}
 
-impl Drop for WhisperUser {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+impl From<String> for AsrError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
     }
 }
 
-pub struct WhisperBackend {
+/// Leases waiting for a given model: they never keep the server from switching to it.
+type Wanting = Arc<Mutex<HashMap<PathBuf, usize>>>;
+
+/// Counts a subsystem using the server; the XPU workers never stop it under an active user.
+pub struct AsrUser {
+    users: Arc<AtomicUsize>,
+    wants: Option<(Wanting, PathBuf)>,
+}
+
+impl Drop for AsrUser {
+    fn drop(&mut self) {
+        if let Some((wanting, model)) = &self.wants
+            && let Ok(mut wanting) = wanting.lock()
+            && let Some(count) = wanting.get_mut(model)
+        {
+            *count -= 1;
+            if *count == 0 {
+                wanting.remove(model);
+            }
+        }
+        self.users.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// When `stop_pool` may stop the server.
+enum StopWhen<'a> {
+    Always,
+    Unused,
+    /// Unless a lease other than those waiting for this model uses a live server.
+    SwitchingTo(&'a Path),
+}
+
+pub struct AsrBackend {
     project_root: PathBuf,
     logs_dir: PathBuf,
     settings: Mutex<Settings>,
@@ -141,12 +183,13 @@ pub struct WhisperBackend {
     reaping: Mutex<Vec<ServerInstance>>,
     lifecycle: tokio::sync::Mutex<()>,
     users: Arc<AtomicUsize>,
+    wanting: Wanting,
     http: reqwest::Client,
     /// Test seam: base URL answering `/inference` without a local process.
     external_url: Option<String>,
 }
 
-impl WhisperBackend {
+impl AsrBackend {
     pub fn new(project_root: PathBuf, logs_dir: PathBuf, settings: Settings) -> Self {
         Self {
             project_root,
@@ -156,6 +199,7 @@ impl WhisperBackend {
             reaping: Mutex::new(Vec::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             users: Arc::new(AtomicUsize::new(0)),
+            wanting: Arc::default(),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .no_proxy()
@@ -208,9 +252,29 @@ impl WhisperBackend {
             .and_then(|p| p.as_ref().map(|p| p.model_path.clone()))
     }
 
-    pub fn acquire_user(&self) -> WhisperUser {
+    /// A lease that takes whatever model is loaded.
+    pub fn acquire_user(&self) -> AsrUser {
         self.users.fetch_add(1, Ordering::SeqCst);
-        WhisperUser(Arc::clone(&self.users))
+        AsrUser {
+            users: Arc::clone(&self.users),
+            wants: None,
+        }
+    }
+
+    /// A lease that needs `model_path`: it does not hold the server against a switch to it.
+    pub fn acquire_user_for(&self, model_path: PathBuf) -> AsrUser {
+        if let Ok(mut wanting) = self.wanting.lock() {
+            *wanting.entry(model_path.clone()).or_default() += 1;
+        }
+        let mut user = self.acquire_user();
+        user.wants = Some((Arc::clone(&self.wanting), model_path));
+        user
+    }
+
+    fn users_wanting(&self, model_path: &Path) -> usize {
+        self.wanting
+            .lock()
+            .map_or(0, |w| w.get(model_path).copied().unwrap_or(0))
     }
 
     pub fn active_users(&self) -> usize {
@@ -219,7 +283,7 @@ impl WhisperBackend {
 
     pub fn reconfigure(&self, settings: Settings) -> Result<(), String> {
         if self.is_running() && !self.is_external() {
-            return Err("Ferma whisper-server prima di riconfigurarlo".to_string());
+            return Err("Ferma il motore di trascrizione prima di riconfigurarlo".to_string());
         }
         if let Ok(mut s) = self.settings.lock() {
             *s = settings;
@@ -227,26 +291,30 @@ impl WhisperBackend {
         Ok(())
     }
 
-    /// Starts the pool, or restarts it when the model or the VAD mode differ.
+    /// Starts the pool, or restarts it when the model or the VAD mode differ. The caller holds
+    /// a lease for this model: a restart under any user of another model is refused.
     pub async fn ensure_running(
         &self,
         request: LaunchRequest,
         cancel: CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), AsrError> {
         if self.is_external() {
             return Ok(());
         }
         let _lifecycle = self.lifecycle.lock().await;
         let vad = request.vad_model_path.is_some();
         if self.is_running()
-            && (request.preserve_running_mode
-                || (self.loaded_model().as_ref() == Some(&request.model_path)
-                    && self.server_vad_enabled() == vad))
+            && self.loaded_model().as_ref() == Some(&request.model_path)
+            && (request.preserve_running_mode || self.server_vad_enabled() == vad)
         {
             return Ok(());
         }
-        self.stop()?;
-        self.spawn_pool(&request, cancel).await
+        // Checked and stopped under one lock: a lease taken meanwhile either blocks the switch
+        // or finds the server already gone.
+        if !self.stop_pool(StopWhen::SwitchingTo(&request.model_path))? {
+            return Err(AsrError::InUse);
+        }
+        Ok(self.spawn_pool(&request, cancel).await?)
     }
 
     async fn spawn_pool(
@@ -255,11 +323,11 @@ impl WhisperBackend {
         cancel: CancellationToken,
     ) -> Result<(), String> {
         let cfg = self.settings_snapshot();
-        let binary = find_whisper_server(&self.project_root)
-            .ok_or_else(|| "whisper-server non trovato. Eseguire install.sh.".to_string())?;
+        let binary = find_asr_server(&self.project_root)
+            .ok_or_else(|| "CrispASR non trovato. Eseguire install.sh.".to_string())?;
         let (bin, root) = (binary.clone(), self.project_root.clone());
         let env = tokio::task::spawn_blocking(move || {
-            verify_sycl_binary(&bin, &root).map(|()| build_whisper_sycl_env(&root))
+            verify_sycl_binary(&bin, &root).map(|()| build_asr_sycl_env(&root))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -269,8 +337,8 @@ impl WhisperBackend {
         for index in 0..cfg.backend_instances.clamp(1, 4) as u16 {
             let port = cfg.server_port + index;
             let log_path = self.logs_dir.join(match index {
-                0 => "whisper-server.log".to_string(),
-                n => format!("whisper-server-{}.log", n + 1),
+                0 => "crispasr-server.log".to_string(),
+                n => format!("crispasr-server-{}.log", n + 1),
             });
             let _ = std::fs::remove_file(&log_path);
             let spec = SpawnSpec::new(&binary, server_args(&cfg, request, port))
@@ -278,7 +346,7 @@ impl WhisperBackend {
                 .with_stdout_log(&log_path);
             let process = ProcessSpawner::global()
                 .spawn(spec)
-                .map_err(|e| format!("Avvio whisper-server fallito: {e}"))?;
+                .map_err(|e| format!("Avvio di CrispASR fallito: {e}"))?;
             instances.push(ServerInstance {
                 port,
                 process,
@@ -320,12 +388,12 @@ impl WhisperBackend {
         let url = format!("http://{}:{}/health", SyclDefaults::HOST, instance.port);
         loop {
             if cancel.is_cancelled() {
-                return Err("Avvio whisper-server annullato".to_string());
+                return Err("Avvio del motore di trascrizione annullato".to_string());
             }
             if let Ok(Some(status)) = instance.process.try_wait() {
                 let detail = native_failure_detail(&instance.log_path);
                 return Err(format!(
-                    "whisper-server terminato durante l'avvio ({status}) {detail}. Log: {}",
+                    "CrispASR terminato durante l'avvio ({status}) {detail}. Log: {}",
                     instance.log_path.display()
                 ));
             }
@@ -334,13 +402,14 @@ impl WhisperBackend {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err("whisper-server non ha risposto al controllo di avvio".to_string());
+                return Err("CrispASR non ha risposto al controllo di avvio".to_string());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
-    /// One throwaway inference compiles the SYCL kernels; real requests queue behind it.
+    /// One throwaway inference compiles the SYCL kernels (about 8 s for Nano on the Arc iGPU);
+    /// real requests queue behind it.
     fn start_warm_up(&self, port: u16, beam_size: u32) {
         let http = self.http.clone();
         let mut seed = 0x2545_F491u32;
@@ -356,14 +425,17 @@ impl WhisperBackend {
             let Ok(part) = wav_part(encode_pcm16_to_wav(&pcm, 16_000)) else {
                 return;
             };
+            // With a VAD model loaded the server always runs VAD, which would drop the noise
+            // before the model: a threshold near zero lets it through. Word timestamps compile
+            // the kernels of the verbose path too.
             let form = Form::new()
                 .part("file", part)
                 .text("temperature", "0.0")
-                .text("temperature_inc", "0.0")
-                .text("response_format", "json")
+                .text("response_format", "verbose_json")
+                .text("timestamp_granularities[]", "word")
                 .text("beam_size", beam_size.to_string())
-                .text("vad", "false");
-            let url = format!("http://{}:{port}/inference", SyclDefaults::HOST);
+                .text("vad_threshold", "0.01");
+            let url = format!("http://{}:{port}{TRANSCRIPTIONS}", SyclDefaults::HOST);
             if let Err(e) = http
                 .post(url)
                 .timeout(WARMUP_TIMEOUT)
@@ -371,30 +443,38 @@ impl WhisperBackend {
                 .send()
                 .await
             {
-                tracing::info!("Riscaldamento whisper-server non riuscito: {e}");
+                tracing::info!("Riscaldamento del motore di trascrizione non riuscito: {e}");
             }
         });
     }
 
     /// Stops and reaps the whole pool; fails if a process survives (the GPU is not free).
     pub fn stop(&self) -> Result<(), String> {
-        self.stop_pool(false).map(|_| ())
+        self.stop_pool(StopWhen::Always).map(|_| ())
     }
 
     /// Like `stop`, but `false` leaves the server to who is using it. An user acquired before
     /// looking at the server always finds it untouched.
     pub fn stop_unused(&self) -> Result<bool, String> {
-        self.stop_pool(true)
+        self.stop_pool(StopWhen::Unused)
     }
 
-    fn stop_pool(&self, only_unused: bool) -> Result<bool, String> {
+    fn stop_pool(&self, when: StopWhen<'_>) -> Result<bool, String> {
         if self.is_external() {
-            return Ok(!only_unused || self.active_users() == 0);
+            return Ok(!matches!(when, StopWhen::Unused) || self.active_users() == 0);
         }
         let mut reaping = self.reaping.lock().map_err(|_| "lock poisoned")?;
         {
             let mut pool = self.pool.lock().map_err(|_| "lock poisoned")?;
-            if only_unused && self.active_users() > 0 {
+            let blocked = match when {
+                StopWhen::Always => false,
+                StopWhen::Unused => self.active_users() > 0,
+                StopWhen::SwitchingTo(model) => {
+                    pool.as_mut().is_some_and(Pool::is_alive)
+                        && self.active_users() > self.users_wanting(model)
+                }
+            };
+            if blocked {
                 return Ok(false);
             }
             if let Some(pool) = pool.take() {
@@ -409,7 +489,7 @@ impl WhisperBackend {
         if reaping.is_empty() {
             Ok(true)
         } else {
-            Err("Whisper non si è arrestato: cambio motore interrotto".to_string())
+            Err("Il motore di trascrizione non si è arrestato: cambio interrotto".to_string())
         }
     }
 
@@ -418,7 +498,7 @@ impl WhisperBackend {
         request: TranscribeRequest<'_>,
         cancel: &CancellationToken,
     ) -> Result<Transcription, String> {
-        let not_running = || "whisper-server non in esecuzione".to_string();
+        let not_running = || "Motore di trascrizione non in esecuzione".to_string();
         let scheduler = {
             let mut pool = self.pool.lock().map_err(|_| not_running())?;
             let pool = pool.as_mut().ok_or_else(not_running)?;
@@ -446,7 +526,6 @@ impl WhisperBackend {
         let mut form = Form::new()
             .part("file", wav_part(request.wav)?)
             .text("temperature", "0.0")
-            .text("temperature_inc", "0.0")
             .text(
                 "response_format",
                 if request.verbose {
@@ -456,20 +535,17 @@ impl WhisperBackend {
                 },
             )
             .text("beam_size", beam_size.to_string());
-        if !request.language.is_empty() {
+        // CrispASR detects the language when the field is missing.
+        if !request.language.is_empty() && request.language != "auto" {
             form = form.text("language", request.language.to_string());
         }
-        if let Some(prompt) = request.prompt.map(str::trim).filter(|p| !p.is_empty()) {
-            form = form.text("prompt", prompt.to_string());
-        }
         if request.verbose {
-            // Language detection after VAD removed all audio fails inside whisper.cpp.
-            form = form.text("no_language_probabilities", "true");
+            form = form.text("timestamp_granularities[]", "word");
         }
         let send = async {
             let response = self
                 .http
-                .post(format!("{url}/inference"))
+                .post(format!("{url}{TRANSCRIPTIONS}"))
                 .timeout(request.timeout)
                 .multipart(form)
                 .send()
@@ -485,16 +561,16 @@ impl WhisperBackend {
                     .take(500)
                     .collect();
                 return Err(format!(
-                    "Trascrizione fallita: HTTP {status} su /inference: {body}"
+                    "Trascrizione fallita: HTTP {status} su {TRANSCRIPTIONS}: {body}"
                 ));
             }
             let raw = response
                 .bytes()
                 .await
                 .map_err(|e| self.describe_failure(slot.slot, &e.without_url().to_string()))?;
-            // whisper.cpp may split a multi-byte token across segments: decode tolerantly.
+            // A multi-byte character may be split across tokens: decode tolerantly.
             serde_json::from_str::<Value>(&String::from_utf8_lossy(&raw))
-                .map_err(|e| format!("Risposta Whisper non valida: {e}"))
+                .map_err(|e| format!("Risposta del motore di trascrizione non valida: {e}"))
         };
         let body = tokio::select! {
             _ = cancel.cancelled() => return Err("Trascrizione annullata".to_string()),
@@ -529,16 +605,16 @@ impl WhisperBackend {
             if exited.is_some() || !detail.is_empty() {
                 let status = exited.map(|s| format!(" ({s})")).unwrap_or_default();
                 return format!(
-                    "Trascrizione fallita: il motore Whisper si è arrestato{status}. {detail} Log: {}",
+                    "Trascrizione fallita: il motore di trascrizione si è arrestato{status}. {detail} Log: {}",
                     instance.log_path.display()
                 );
             }
         }
-        format!("Trascrizione fallita su /inference: {err}")
+        format!("Trascrizione fallita su {TRANSCRIPTIONS}: {err}")
     }
 }
 
-impl Drop for WhisperBackend {
+impl Drop for AsrBackend {
     fn drop(&mut self) {
         let _ = self.stop();
     }
@@ -557,25 +633,24 @@ impl Drop for SlotGuard {
 
 fn server_args(cfg: &Settings, request: &LaunchRequest, port: u16) -> Vec<String> {
     let mut args = vec![
+        "--server".to_string(),
         "-m".to_string(),
         request.model_path.to_string_lossy().into_owned(),
         "--port".to_string(),
         port.to_string(),
         "--host".to_string(),
         SyclDefaults::HOST.to_string(),
-        "--split-on-word".to_string(),
-        "--no-fallback".to_string(),
-        "--beam-size".to_string(),
+        "-bs".to_string(),
         cfg.beam_size.to_string(),
     ];
     if let Some(vad) = &request.vad_model_path {
         args.extend([
             "--vad".to_string(),
-            "--vad-model".to_string(),
+            "-vm".to_string(),
             vad.to_string_lossy().into_owned(),
-            "--vad-threshold".to_string(),
+            "-vt".to_string(),
             SyclDefaults::VAD_THRESHOLD.to_string(),
-            "--vad-min-silence-duration-ms".to_string(),
+            "-vsd".to_string(),
             cfg.vad_min_silence_ms.to_string(),
         ]);
     }
@@ -626,7 +701,7 @@ fn failure_symbols(log: &str) -> String {
             push("bad_alloc".to_string());
         }
         let start = line.trim_start();
-        if ["error:", "ggml_", "whisper_"]
+        if ["error:", "ggml_", "crispasr"]
             .iter()
             .any(|p| start.starts_with(p))
             && line.to_lowercase().contains("out of memory")
@@ -671,7 +746,7 @@ mod tests {
 
     fn launch(vad: Option<&str>) -> LaunchRequest {
         LaunchRequest {
-            model_path: PathBuf::from("/m/model.bin"),
+            model_path: PathBuf::from("/m/model.gguf"),
             vad_model_path: vad.map(PathBuf::from),
             preserve_running_mode: false,
             warm_up: false,
@@ -682,8 +757,8 @@ mod tests {
     fn server_command_matches_the_validated_flags() {
         let cfg = Settings::default();
         let args = server_args(&cfg, &launch(Some("/m/vad.bin")), 8082).join(" ");
-        assert!(args.contains("--split-on-word --no-fallback --beam-size 1"));
-        assert!(args.contains("--vad --vad-model /m/vad.bin --vad-threshold 0.5"));
+        assert!(args.starts_with("--server -m /m/model.gguf --port 8082 --host 127.0.0.1 -bs 1"));
+        assert!(args.contains("--vad -vm /m/vad.bin -vt 0.5 -vsd 500"));
         assert!(
             !server_args(&cfg, &launch(None), 8082)
                 .join(" ")
@@ -693,7 +768,7 @@ mod tests {
 
     #[test]
     fn failure_detail_never_contains_transcript_text() {
-        let log = "whisper_print: ieri abbiamo parlato di out-of-scope\n\
+        let log = "crispasr-server: ieri abbiamo parlato di out-of-scope\n\
                    Error OP GET_ROWS at file\n\
                    level_zero backend failed with UR_RESULT_ERROR_DEVICE_LOST here\n\
                    il paziente Rossi ha out of memory";
@@ -705,13 +780,33 @@ mod tests {
 
     #[test]
     fn user_lease_is_released_on_drop() {
-        let backend =
-            WhisperBackend::new(PathBuf::new(), std::env::temp_dir(), Settings::default());
+        let backend = AsrBackend::new(PathBuf::new(), std::env::temp_dir(), Settings::default());
         let a = backend.acquire_user();
         let b = backend.acquire_user();
         assert_eq!(backend.active_users(), 2);
         drop(a);
         drop(b);
         assert_eq!(backend.active_users(), 0);
+    }
+
+    #[test]
+    fn only_leases_for_the_same_model_ignore_a_switch_to_it() {
+        let backend = AsrBackend::new(PathBuf::new(), std::env::temp_dir(), Settings::default());
+        let (full, nano) = (PathBuf::from("/m/full.gguf"), PathBuf::from("/m/nano.gguf"));
+        let live = backend.acquire_user_for(full.clone());
+        let file = backend.acquire_user_for(full.clone());
+        let dictation = backend.acquire_user();
+        assert_eq!(backend.users_wanting(&full), 2);
+        assert_eq!(backend.users_wanting(&nano), 0);
+        assert_eq!(backend.active_users(), 3);
+        drop((live, dictation));
+        assert_eq!(backend.users_wanting(&full), 1);
+        drop(file);
+        assert_eq!(backend.users_wanting(&full), 0);
+        assert!(backend.wanting.lock().unwrap().is_empty());
+        assert!(
+            backend.stop_pool(StopWhen::SwitchingTo(&nano)).unwrap(),
+            "no pool to keep"
+        );
     }
 }

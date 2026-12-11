@@ -1,4 +1,5 @@
-//! Ephemeral PyTorch XPU worker processes (`python -m core.qwen_worker`).
+//! Ephemeral PyTorch XPU worker processes (`python -m core.xpu_worker`): speaker diarization
+//! and Demucs.
 //!
 //! Each stage owns a process, so joining it releases the whole GPU context.
 
@@ -12,28 +13,30 @@ use suite_process::{ProcessSpawner, SpawnSpec, read_log_tail_from_offset};
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
+use crate::asr::AsrBackend;
 use crate::gpu_guard::{IntelArcGpuGuard, check_available_ram, read_mem_available_bytes};
-use crate::whisper::WhisperBackend;
 
 #[derive(Debug, Clone, Default)]
-pub struct QwenModelsStatus {
+pub struct MeetingModelsStatus {
     pub ready: bool,
     pub dependencies_ready: bool,
     pub busy: bool,
     pub progress: u32,
     pub error: String,
-    pub download_gb: f64,
+    pub download_mb: u64,
+    /// The 2B transcription model is not installed (it is managed in Settings).
+    pub transcription_model_missing: bool,
 }
 
-/// Local assets pinned by `config/qwen-models.json`.
-pub struct QwenManifest {
+/// Local assets pinned by `config/meeting-models.json`.
+pub struct MeetingManifest {
     root: PathBuf,
     manifest: Value,
 }
 
-impl QwenManifest {
+impl MeetingManifest {
     pub fn load(project_root: &Path, models_root: &Path) -> Result<Self, String> {
-        let path = project_root.join("config/qwen-models.json");
+        let path = project_root.join("config/meeting-models.json");
         let raw = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
             root: models_root.to_path_buf(),
@@ -95,24 +98,27 @@ impl QwenManifest {
         }) && any
     }
 
-    pub fn download_gb(&self) -> f64 {
+    pub fn download_mb(&self) -> u64 {
         let total: u64 = self.files().map(|(_, bytes)| bytes).sum();
-        (total as f64 / 1e8).round() / 10.0
+        total.div_ceil(1_000_000)
     }
 }
 
-pub fn inspect_qwen_models_status(project_root: &Path, models_dir: &Path) -> QwenModelsStatus {
+pub fn inspect_meeting_models_status(
+    project_root: &Path,
+    models_dir: &Path,
+) -> MeetingModelsStatus {
     let has_python = find_xpu_python(project_root).is_some();
-    let mut status = QwenModelsStatus {
+    let mut status = MeetingModelsStatus {
         dependencies_ready: has_python,
         ..Default::default()
     };
     if !has_python {
         status.error = "Ambiente PyTorch XPU (.venv) non trovato. Esegui ./install.sh.".to_string();
     }
-    match QwenManifest::load(project_root, models_dir) {
+    match MeetingManifest::load(project_root, models_dir) {
         Ok(manifest) => {
-            status.download_gb = manifest.download_gb();
+            status.download_mb = manifest.download_mb();
             status.ready = has_python && manifest.complete();
         }
         Err(e) => status.error = format!("Elenco modelli riunioni non leggibile: {e}"),
@@ -155,19 +161,21 @@ pub fn find_xpu_python(project_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Takes the GPU for a worker sequence: refuses while Whisper has active users, then stops it.
+/// Takes the GPU for a worker sequence: refuses while the transcription engine has active
+/// users, then stops it.
 pub fn acquire_engine(
-    whisper: &WhisperBackend,
+    asr: &AsrBackend,
     guard: &IntelArcGpuGuard,
 ) -> Result<OwnedMutexGuard<()>, String> {
     let lease = guard.acquire_for_xpu_worker().map_err(|e| e.to_string())?;
-    if !whisper.stop_unused()? {
+    if !asr.stop_unused()? {
         return Err(
-            "Whisper è in uso da un'altra trascrizione o dalla dettatura: terminala e riprova."
+            "Il motore di trascrizione è in uso da un'altra trascrizione o dalla dettatura: \
+             terminala e riprova."
                 .to_string(),
         );
     }
-    // Only now: an idle Whisper holds gigabytes.
+    // Only now: an idle transcription engine holds gigabytes.
     check_available_ram(read_mem_available_bytes()).map_err(|e| e.to_string())?;
     Ok(lease)
 }
@@ -180,7 +188,6 @@ pub struct XpuStage<'a> {
     pub models_dir: &'a Path,
     pub diarization_models: Option<&'a Path>,
     pub speakers: u32,
-    pub language: &'a str,
     pub logs_dir: &'a Path,
 }
 
@@ -204,7 +211,7 @@ pub async fn run_xpu_stage(
 
     let mut args = vec![
         "-m".to_string(),
-        "core.qwen_worker".to_string(),
+        "core.xpu_worker".to_string(),
         "--stage".to_string(),
         stage.to_string(),
         "--source".to_string(),
@@ -215,8 +222,6 @@ pub async fn run_xpu_stage(
         job.models_dir.to_string_lossy().into_owned(),
         "--speakers".to_string(),
         job.speakers.to_string(),
-        "--language".to_string(),
-        job.language.to_string(),
     ];
     if let Some(dir) = job.diarization_models {
         args.push("--diarization-models".to_string());
@@ -300,19 +305,19 @@ fn latest_progress(tail: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn manifest(dir: &Path) -> QwenManifest {
+    fn manifest(dir: &Path) -> MeetingManifest {
         fs::create_dir_all(dir.join("config")).unwrap();
         fs::write(
-            dir.join("config/qwen-models.json"),
+            dir.join("config/meeting-models.json"),
             json!({"models": [
-                {"name": "qwen-asr", "files": [{"name": "a.bin", "bytes": 3}]},
+                {"name": "extra", "files": [{"name": "a.bin", "bytes": 3}]},
                 {"name": "community3", "directory": "diarization/community-1",
                  "files": [{"name": "b.bin", "bytes": 2}]},
             ]})
             .to_string(),
         )
         .unwrap();
-        QwenManifest::load(dir, &dir.join("models")).unwrap()
+        MeetingManifest::load(dir, &dir.join("models")).unwrap()
     }
 
     #[test]
@@ -321,9 +326,9 @@ mod tests {
         let m = manifest(dir.path());
         assert!(!m.complete());
         let models = dir.path().join("models");
-        fs::create_dir_all(models.join("qwen-asr")).unwrap();
+        fs::create_dir_all(models.join("extra")).unwrap();
         fs::create_dir_all(models.join("diarization/community-1")).unwrap();
-        fs::write(models.join("qwen-asr/a.bin"), b"123").unwrap();
+        fs::write(models.join("extra/a.bin"), b"123").unwrap();
         fs::write(models.join("diarization/community-1/b.bin"), b"1").unwrap();
         assert!(!m.complete(), "truncated file must not count as installed");
         fs::write(models.join("diarization/community-1/b.bin"), b"12").unwrap();
@@ -334,8 +339,9 @@ mod tests {
     #[test]
     fn repository_manifest_is_readable() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let m = QwenManifest::load(&root, Path::new("/nonexistent")).unwrap();
-        assert!(m.download_gb() > 1.0);
+        let m = MeetingManifest::load(&root, Path::new("/nonexistent")).unwrap();
+        assert!(m.download_mb() > 0);
+        assert!(m.diarization_root().is_some());
         assert!(!m.complete());
     }
 

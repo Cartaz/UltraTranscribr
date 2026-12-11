@@ -6,10 +6,9 @@ runs this module too.
 from __future__ import annotations
 
 import importlib.util
-import os
 import sys
 
-from core.qwen_models import QwenModelManager
+from core.meeting_models import MeetingModelManager
 from core.torch_xpu import probe_torch_xpu
 
 _PACKAGES = (
@@ -31,12 +30,6 @@ def _available(package: str) -> bool:
         return False
 
 
-def _meetings_wanted() -> bool:
-    """The choice made when running install.sh."""
-    old = os.environ.get("ULTRATRANSCRIBR_ENGLISH") or "1"
-    return (os.environ.get("ULTRATRANSCRIBR_QWEN") or old) == "1"
-
-
 def checks() -> list[tuple[str, bool, str]]:
     result = [
         ("Python 3.12+", sys.version_info >= (3, 12), sys.version.split()[0]),
@@ -46,16 +39,13 @@ def checks() -> list[tuple[str, bool, str]]:
     result.append(
         ("Pacchetti Python", not missing, ", ".join(missing) or "installati")
     )
-    if not _meetings_wanted():
-        result.append(("Motore riunioni", True, "non installato, come richiesto"))
-        return result
     try:
-        versions = QwenModelManager().dependencies()
+        versions = MeetingModelManager().dependencies()
         result.append(
-            ("Motore riunioni", True, f"transformers {versions['transformers']}")
+            ("Voci delle riunioni", True, f"pyannote.audio {versions['pyannote.audio']}")
         )
     except RuntimeError as exc:
-        result.append(("Motore riunioni", False, str(exc)))
+        result.append(("Voci delle riunioni", False, str(exc)))
     return result
 
 

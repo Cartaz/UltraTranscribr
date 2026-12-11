@@ -1,4 +1,4 @@
-//! Priority scheduler with bounded starvation (30 s aging) for shared whisper-server capacity,
+//! Priority scheduler with bounded starvation (30 s aging) for shared transcription server capacity,
 //! matching `core/inference_scheduler.py`.
 
 use std::collections::VecDeque;

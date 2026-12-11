@@ -1,4 +1,4 @@
-//! Conservative Whisper text deduplication matching `core/text_dedup.py`.
+//! Conservative transcript text deduplication matching `core/text_dedup.py`.
 
 const PUNCT: &[char] = &[
     '.', ',', ';', ':', '!', '?', '-', '\'', '"', '(', ')', '[', ']', '{', '}',

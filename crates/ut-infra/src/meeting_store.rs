@@ -208,7 +208,11 @@ impl MeetingStore {
         pipeline: &str,
         provenance: Value,
     ) -> Result<(), String> {
-        if !matches!(pipeline, "whisper" | "english_qwen" | "qwen_meeting") {
+        // Older ids stay valid: their meetings can still recompute the speakers.
+        if !matches!(
+            pipeline,
+            "cohere_meeting" | "whisper" | "english_qwen" | "qwen_meeting"
+        ) {
             return Err("percorso riunione non valido".to_string());
         }
         let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_string())?;

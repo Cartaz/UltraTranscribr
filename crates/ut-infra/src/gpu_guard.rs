@@ -12,7 +12,7 @@ use ut_core::constants::MIN_AVAILABLE_RAM_BYTES;
 #[derive(Debug, thiserror::Error)]
 pub enum GpuGuardError {
     #[error(
-        "Un processo Meeting/XPU non è terminato dopo SIGKILL; avvio Whisper rifiutato per evitare deadlock GPU."
+        "Un processo Meeting/XPU non è terminato dopo SIGKILL; avvio del motore di trascrizione rifiutato per evitare deadlock GPU."
     )]
     MeetingEngineStillRunning,
     #[error(
@@ -49,7 +49,7 @@ pub fn check_available_ram(available: Option<u64>) -> Result<(), GpuGuardError> 
     }
 }
 
-/// Mutual exclusion for the shared Intel Arc iGPU: `whisper-server` and the PyTorch XPU workers
+/// Mutual exclusion for the shared Intel Arc iGPU: the CrispASR server and the PyTorch XPU workers
 /// must never own it together.
 #[derive(Clone, Default)]
 pub struct IntelArcGpuGuard {
@@ -80,7 +80,7 @@ impl IntelArcGpuGuard {
     }
 
     /// Waits briefly: a finishing worker releases the GPU within moments.
-    pub async fn acquire_for_whisper(&self) -> Result<OwnedMutexGuard<()>, GpuGuardError> {
+    pub async fn acquire_for_asr(&self) -> Result<OwnedMutexGuard<()>, GpuGuardError> {
         if self.is_child_stuck() {
             return Err(GpuGuardError::MeetingEngineStillRunning);
         }
@@ -89,7 +89,7 @@ impl IntelArcGpuGuard {
             .map_err(|_| GpuGuardError::Busy)
     }
 
-    /// The caller checks the memory once Whisper is unloaded.
+    /// The caller checks the memory once the transcription engine is unloaded.
     pub fn acquire_for_xpu_worker(&self) -> Result<OwnedMutexGuard<()>, GpuGuardError> {
         if self.is_child_stuck() {
             return Err(GpuGuardError::MeetingEngineStillRunning);
@@ -130,9 +130,9 @@ mod tests {
             .spawn()
             .unwrap();
         guard.mark_child_stuck(child.id());
-        assert!(guard.acquire_for_whisper().await.is_err());
+        assert!(guard.acquire_for_asr().await.is_err());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(guard.acquire_for_whisper().await.is_ok());
+        assert!(guard.acquire_for_asr().await.is_ok());
     }
 }

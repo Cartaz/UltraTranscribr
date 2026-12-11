@@ -1,4 +1,7 @@
-"""One isolated stage of the Qwen meeting pipeline."""
+"""One isolated PyTorch XPU stage: meeting speakers (Community-1) or vocal isolation (Demucs).
+
+Speech recognition runs in the native CrispASR server, not here.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +15,7 @@ import wave
 from pathlib import Path
 from threading import Event
 
-from core.qwen_models import QwenModelManager
-from core.meeting_engine import meeting_language
+from core.meeting_models import MeetingModelManager
 
 
 def save(path: Path, value) -> None:
@@ -39,25 +41,15 @@ def run_stage(
     stage: str,
     source: Path,
     work: Path,
-    models: QwenModelManager,
+    models: MeetingModelManager,
     diarization_models: Path | None = None,
     speakers: int = 0,
-    language: str = "en",
 ):
-    # The other stages do not read the language: any file may be isolated or diarized.
-    if stage in {"prepare", "prepare_diar", "asr", "ctc", "qwen", "combine"}:
-        language = meeting_language(language)
     audio = work / "audio.wav"
     if stage == "download":
         models.dependencies()
         models.download(cancel=Event(), progress=progress)
-    elif stage in {"prepare", "prepare_diar"}:
-        versions = models.dependencies() if stage == "prepare" else {}
-        hashes = (
-            models.verify(progress=lambda value: progress(int(value * 0.8)))
-            if stage == "prepare"
-            else {}
-        )
+    elif stage == "prepare_diar":
         original = digest(source)
         subprocess.run(
             [
@@ -86,91 +78,10 @@ def run_stage(
         save(
             work / "provenance.json",
             {
-                "pipeline": ("qwen-dual-alignment-community3" if language == "en"
-                             else "qwen-multilingual-alignment-community3"),
                 "source_sha256": original,
                 "pcm_sha256": digest(audio),
                 "frames": frames,
                 "sample_rate": 16000,
-                "versions": versions,
-                "models": hashes,
-                "ASR": {
-                    "language": language, "chunk_s": 30, "overlap_s": 0,
-                    "VAD": False, "max_new_tokens": 512,
-                    "token_limit_recovery": {
-                        "policy": "bounded_low_energy_split",
-                        "max_depth": 3, "min_window_s": 3,
-                    },
-                },
-                "alignment": ({"device": "cpu", "CTC_threshold": 0.2} if language == "en"
-                              else {"device": "cpu", "method": "qwen", "language": language}),
-            },
-        )
-    elif stage == "asr":
-        from core.meeting_asr import MeetingTranscriber
-        from core.qwen_asr import QwenASRBackend
-
-        backend = QwenASRBackend(models.path("qwen-asr"), Event())
-        transcriber = MeetingTranscriber(backend, language, progress)
-        try:
-            backend.start()
-            transcriber.run(audio)
-        finally:
-            backend.stop()
-        frames = load(work / "provenance.json")["frames"]
-        if round(transcriber.chunks[-1]["end_s"] * 16000) != frames:
-            raise RuntimeError("La trascrizione della riunione non copre la fine dell'audio.")
-        save(work / "asr.json", transcriber.segments)
-        save(work / "quality.json", transcriber.quality)
-        save(work / "chunks.json", transcriber.chunks)
-        save(work / "requests.json", transcriber.requests)
-        save(work / "asr-audit.json", transcriber.audit())
-    elif stage in {"ctc", "qwen"}:
-        from core.qwen_alignment import align_ctc_rows, align_qwen_rows
-
-        function = align_ctc_rows if stage == "ctc" else align_qwen_rows
-        if stage == "ctc" and language != "en":
-            raise ValueError("L'allineamento CTC inglese richiede la lingua en")
-        name = "ctc-en" if stage == "ctc" else "qwen-aligner"
-        rows, calls = function(
-            audio,
-            load(work / "asr.json"),
-            models.path(name),
-            **({"language": language} if stage == "qwen" else {}),
-            progress=lambda index, total, rows, call: progress(
-                int(100 * index / total)
-            ),
-        )
-        save(work / f"{stage}.json", rows)
-        save(work / f"{stage}-calls.json", calls)
-    elif stage == "combine":
-        from core.qwen_timing import combine_word_timings
-
-        provenance = load(work / "provenance.json")
-        qwen_rows = load(work / "qwen.json")
-        rows, changes, clamps = combine_word_timings(
-            load(work / "ctc.json") if language == "en" else qwen_rows,
-            qwen_rows,
-            provenance["frames"] / 16000,
-        )
-        if [row["text"] for row in rows] != [
-            row["text"] for row in load(work / "asr.json")
-        ]:
-            raise RuntimeError("L'allineamento ha modificato il testo riconosciuto.")
-        if (
-            digest(source) != provenance["source_sha256"]
-            or digest(audio) != provenance["pcm_sha256"]
-        ):
-            raise RuntimeError("L'audio è cambiato durante l'elaborazione della riunione.")
-        save(
-            work / "final.json",
-            {
-                "segments": rows,
-                "quality": load(work / "quality.json"),
-                "provenance": provenance,
-                "changed_words": changes,
-                "monotone_start_clamps": clamps,
-                "source_audit": load(work / "asr-audit.json"),
             },
         )
     elif stage == "diar":
@@ -257,12 +168,7 @@ def main():
         "--stage",
         choices=[
             "download",
-            "prepare",
             "prepare_diar",
-            "asr",
-            "ctc",
-            "qwen",
-            "combine",
             "diar",
             "demucs",
             "diar_legacy",
@@ -274,7 +180,6 @@ def main():
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--diarization-models", type=Path)
     parser.add_argument("--speakers", type=int, default=0)
-    parser.add_argument("--language", default="en")
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     # Only these stages may fetch model files.
@@ -287,10 +192,9 @@ def main():
             args.stage,
             args.source,
             args.work,
-            QwenModelManager(args.models),
+            MeetingModelManager(args.models),
             args.diarization_models,
             args.speakers,
-            args.language,
         )
         save(
             args.work / f"{args.stage}-result.json",

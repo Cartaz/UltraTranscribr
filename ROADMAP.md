@@ -202,3 +202,13 @@ Only after the safety/session architecture is stable:
 - [x] Record real end-to-end latency, clipboard/focus behavior and portal recovery using `docs/DICTATION_VALIDATION.md`.
 
 Strategic review: Phase 11 keeps canonical operational state in Python, confines desktop permissions/injection to `ui/native/`, shares one inference-capacity owner, does not alter normal Live segmentation, and has been validated on the target KDE/Wayland system: insertion goes through Klipper because KWin ignores clipboard changes from unfocused clients.
+
+## Phase 12 — Cohere Transcribe 2 replaces Whisper and Qwen
+
+The phases above describe the Whisper and Qwen engines of their time; their history is kept as written.
+
+- [x] Measure Cohere Transcribe 2 (2B) and Nano against Whisper large-v3 and Qwen3-ASR-1.7B on the Arc iGPU (FLEURS it: WER 1.29% / 2.06% vs 2.32% / 2.82%).
+- [x] Replace `whisper-server` with the CrispASR SYCL server, keeping the Rust pool, scheduler and leases.
+- [x] Dictation on Nano, loaded at startup; Live, File and Meetings on the 2B model, swapped in for Nano and swapped back when idle.
+- [x] Meeting transcription in Rust on the same server; Python only for Community-1 and Demucs.
+- [x] Drop prompts (Cohere takes none) and limit languages to the 14 the model supports.

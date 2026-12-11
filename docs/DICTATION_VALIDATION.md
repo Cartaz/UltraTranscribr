@@ -18,7 +18,7 @@ Do not continue past an `ERRORE`. An `AVVISO` is acceptable only when the warnin
 2. Trigger Dictation for the first time and verify KDE presents the expected Global Shortcut and Remote Desktop keyboard permission flows.
 3. Close the main window and confirm UltraTranscribr remains available in the tray.
 4. Dictate while the main window is hidden.
-5. Quit explicitly from the tray and confirm no `whisper-server` child remains.
+5. Quit explicitly from the tray and confirm no `crispasr` child remains.
 6. Relaunch and verify portal permissions recover cleanly; if KDE asks again, record the portal/version behavior.
 
 ## 3. Cross-application matrix
@@ -48,7 +48,7 @@ For every target also test an empty field, insertion in the middle of existing t
 
 - Dictation while normal Live is active: Dictation should receive the next available inference slot without terminating Live.
 - Dictation while File transcription is active: active File inference may finish, then Dictation should be scheduled first.
-- Stop File during active Dictation: the shared whisper-server must not be killed; an already-active File HTTP request may finish before the worker reaches `stopped`.
+- Stop File during active Dictation: the shared CrispASR server must not be killed; an already-active File HTTP request may finish before the worker reaches `stopped`.
 - Repeat with `backend_instances=2` only if memory headroom is known to be sufficient.
 
 ## 6. Latency capture

@@ -1,4 +1,4 @@
-//! Resumable, revision-pinned and hash-verified download of the Whisper and VAD models.
+//! Resumable, revision-pinned and hash-verified download of the Cohere Transcribe 2 and VAD models.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -19,33 +19,24 @@ struct ModelAsset {
     sha256: &'static str,
 }
 
-const WHISPER_REPO: &str = "ggerganov/whisper.cpp";
-const WHISPER_REVISION: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
-
+/// GGUF conversions of `CohereLabs/cohere-transcribe-2.0` and `-nano` (Apache 2.0) for CrispASR.
+/// F16 keeps the reference accuracy: on FLEURS it the WER matches the PyTorch weights.
 const ASR_ASSETS: &[ModelAsset] = &[
     ModelAsset {
-        model: "large-v3",
-        repo: WHISPER_REPO,
-        revision: WHISPER_REVISION,
-        filename: "ggml-large-v3.bin",
-        bytes: 3_095_033_483,
-        sha256: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+        model: "cohere-transcribe-2-nano",
+        repo: "cstr/cohere-transcribe-2.0-nano-GGUF",
+        revision: "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+        filename: "cohere-transcribe-2-nano-f16.gguf",
+        bytes: 918_603_776,
+        sha256: "c3dca05556a881d37d9af2aeeb0b0fe90b2c11be9fda668369522524887f824c",
     },
     ModelAsset {
-        model: "large-v3-turbo",
-        repo: WHISPER_REPO,
-        revision: WHISPER_REVISION,
-        filename: "ggml-large-v3-turbo.bin",
-        bytes: 1_624_555_275,
-        sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-    },
-    ModelAsset {
-        model: "medium",
-        repo: WHISPER_REPO,
-        revision: WHISPER_REVISION,
-        filename: "ggml-medium.bin",
-        bytes: 1_533_763_059,
-        sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+        model: "cohere-transcribe-2",
+        repo: "cstr/cohere-transcribe-2.0-GGUF",
+        revision: "22225efed010d41d55c7b6e188111088fab07be4",
+        filename: "cohere-transcribe-2-f16.gguf",
+        bytes: 4_304_633_760,
+        sha256: "2b15a870c4db0a3777143ecb8679b48d27b3aed22b66b4b49a7371444a8f511a",
     },
 ];
 
@@ -59,7 +50,7 @@ const VAD_ASSET: ModelAsset = ModelAsset {
 };
 
 #[derive(Debug, Clone)]
-pub struct WhisperModelInfo {
+pub struct AsrModelInfo {
     pub model: String,
     pub filename: String,
     pub path: PathBuf,
@@ -69,13 +60,13 @@ pub struct WhisperModelInfo {
     pub expected_bytes: u64,
 }
 
-pub struct WhisperModelManager {
+pub struct AsrModelManager {
     models_dir: PathBuf,
     /// One download at a time: two would write the same partial file.
     fetching: tokio::sync::Mutex<()>,
 }
 
-impl WhisperModelManager {
+impl AsrModelManager {
     pub fn new(models_dir: PathBuf) -> Self {
         Self {
             models_dir,
@@ -90,11 +81,11 @@ impl WhisperModelManager {
             .ok_or_else(|| format!("modello non valido: {model}"))
     }
 
-    pub fn get_model_info(&self, model: &str) -> Result<WhisperModelInfo, String> {
+    pub fn get_model_info(&self, model: &str) -> Result<AsrModelInfo, String> {
         let asset = Self::asset(model)?;
         let path = self.models_dir.join(asset.filename);
         let size_bytes = file_size(&path);
-        Ok(WhisperModelInfo {
+        Ok(AsrModelInfo {
             model: model.to_string(),
             filename: asset.filename.to_string(),
             installed: size_bytes == asset.bytes,
@@ -105,13 +96,26 @@ impl WhisperModelManager {
         })
     }
 
-    /// Models managed from the UI: the configured one plus anything already on disk.
-    pub fn list_ui_models(&self, configured: &str) -> Vec<WhisperModelInfo> {
+    /// Both models, in the order shown by the UI (Nano first).
+    pub fn list_ui_models(&self) -> Vec<AsrModelInfo> {
         ASR_ASSETS
             .iter()
             .filter_map(|a| self.get_model_info(a.model).ok())
-            .filter(|i| i.model == "large-v3" || i.model == configured || i.size_bytes > 0)
             .collect()
+    }
+
+    /// Where a model is, or will be once downloaded.
+    pub fn model_path(&self, model: &str) -> Option<PathBuf> {
+        Self::asset(model)
+            .ok()
+            .map(|a| self.models_dir.join(a.filename))
+    }
+
+    /// File name of a model, to recognize the one a running server holds.
+    pub fn model_file_name(&self, model: &str) -> Option<&'static std::ffi::OsStr> {
+        Self::asset(model)
+            .ok()
+            .map(|a| std::ffi::OsStr::new(a.filename))
     }
 
     pub fn cached_model_path(&self, model: &str) -> Option<PathBuf> {
@@ -292,15 +296,30 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ut_core::constants::AsrModel;
 
     #[test]
     fn truncated_model_is_not_installed() {
         let dir = tempfile::tempdir().unwrap();
-        let mgr = WhisperModelManager::new(dir.path().to_path_buf());
-        fs::write(dir.path().join("ggml-large-v3.bin"), b"truncated").unwrap();
-        assert!(!mgr.get_model_info("large-v3").unwrap().installed);
-        assert!(mgr.cached_model_path("large-v3").is_none());
-        assert!(mgr.delete_model("large-v3").unwrap());
-        assert!(mgr.get_model_info("tiny").is_err());
+        let mgr = AsrModelManager::new(dir.path().to_path_buf());
+        fs::write(
+            dir.path().join("cohere-transcribe-2-nano-f16.gguf"),
+            b"truncated",
+        )
+        .unwrap();
+        let nano = AsrModel::Nano.id();
+        assert!(!mgr.get_model_info(nano).unwrap().installed);
+        assert!(mgr.cached_model_path(nano).is_none());
+        assert!(mgr.delete_model(nano).unwrap());
+        assert!(mgr.get_model_info("large-v3").is_err());
+    }
+
+    #[test]
+    fn every_model_role_has_a_pinned_asset() {
+        for model in AsrModel::ALL {
+            let asset = AsrModelManager::asset(model.id()).unwrap();
+            assert_eq!(asset.sha256.len(), 64);
+            assert_eq!(asset.revision.len(), 40);
+        }
     }
 }

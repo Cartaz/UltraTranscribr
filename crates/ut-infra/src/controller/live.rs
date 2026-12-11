@@ -9,20 +9,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio_util::sync::CancellationToken;
 use ut_core::audio_math::{pcm_f32_to_i16_le, rms_f32};
-use ut_core::constants::{ProcessDefaults, SyclDefaults};
+use ut_core::constants::{AsrModel, ProcessDefaults, SyclDefaults};
 use ut_core::inference_scheduler::InferencePriority;
 use ut_core::settings::Settings;
 use ut_core::text_dedup::{deduplicate_text, remove_chunk_overlap};
 
 use super::{AppController, locked};
+use crate::asr::{TranscribeRequest, encode_pcm16_to_wav, wav_header};
 use crate::audio::{AudioInventory, PulseCaptureHandle, StreamRouteLease, resolve_source};
 use crate::buffer_manager::BufferManager;
 use crate::recorder::MicrophoneRecorder;
-use crate::whisper::{TranscribeRequest, encode_pcm16_to_wav, wav_header};
 
 const MAX_ATTEMPTS: usize = 3;
 const CONTEXT_CHARS: usize = 1200;
-const PROMPT_CHARS: usize = 500;
 const OVERLAP_WORDS: usize = 40;
 pub(super) const CAPTURE_RATE: u32 = 48_000;
 
@@ -245,7 +244,7 @@ impl AppController {
         let settings = self.settings();
         let id = self.history.create_session(
             "live",
-            &settings.model_size,
+            AsrModel::Full.id(),
             language,
             source,
             selected_input,
@@ -257,7 +256,7 @@ impl AppController {
                 id: id.clone(),
                 source: source.to_string(),
                 source_path: selected_input.to_string(),
-                model: settings.model_size.clone(),
+                model: AsrModel::Full.id().to_string(),
                 language: language.to_string(),
                 status: "starting".to_string(),
                 record_audio,
@@ -391,12 +390,12 @@ impl AppController {
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
         selected: String,
-    ) -> Result<Option<crate::whisper::WhisperUser>, String> {
+    ) -> Result<Option<crate::asr::AsrUser>, String> {
         self.set_live_status(session, "preparing_backend");
         let cfg = &session.settings;
         let user = match self
             .ensure_backend(
-                cfg,
+                Some(AsrModel::Full),
                 cfg.vad_filter,
                 self.is_dictating(),
                 true,
@@ -568,10 +567,7 @@ impl AppController {
         }
         let audio = segmenter.audio();
         if !is_silent(&audio) {
-            let Some(text) = self
-                .transcribe_live_segment(session, segmenter, &audio)
-                .await?
-            else {
+            let Some(text) = self.transcribe_live_segment(session, &audio).await? else {
                 return Ok(false);
             };
             let fresh = deduplicate_text(
@@ -598,23 +594,20 @@ impl AppController {
     async fn transcribe_live_segment(
         &self,
         session: &LiveSession,
-        segmenter: &Segmenter,
         audio: &[f32],
     ) -> Result<Option<String>, String> {
         let mut pcm = Vec::with_capacity(audio.len() * 2);
         pcm_f32_to_i16_le(audio, &mut pcm);
         let wav = encode_pcm16_to_wav(&pcm, ProcessDefaults::SAMPLE_RATE);
-        let prompt = tail_chars(&segmenter.context, PROMPT_CHARS);
         let language = locked(&session.snapshot).language.clone();
         let mut last_error = String::new();
         for attempt in 0..MAX_ATTEMPTS {
             let result = self
-                .whisper
+                .asr
                 .transcribe(
                     TranscribeRequest {
                         wav: wav.clone(),
                         language: &language,
-                        prompt: (!prompt.is_empty()).then_some(prompt.as_str()),
                         verbose: false,
                         priority: InferencePriority::Live,
                         timeout: Duration::from_secs_f64(SyclDefaults::LIVE_REQUEST_TIMEOUT_S),
@@ -850,7 +843,10 @@ mod tests {
         );
         let requests = f.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "one 27 s catch-up block, then the rest");
-        assert!(requests[1].contains("prima parte"), "context is the prompt");
+        assert!(
+            !requests[1].contains("name=\"prompt\""),
+            "Cohere takes no prompt"
+        );
         assert!(f.ctrl.list_recovery_wavs().is_empty());
     }
 

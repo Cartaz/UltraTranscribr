@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use ut_core::constants::{ProcessDefaults, SyclDefaults};
+use ut_core::constants::{AsrModel, ProcessDefaults, SyclDefaults};
 use ut_core::inference_scheduler::InferencePriority;
 use ut_core::settings::{Settings, normalize_language};
 use ut_core::text_dedup::{deduplicate_text, remove_chunk_overlap};
@@ -17,15 +17,13 @@ use ut_core::transcript_export::{TranscriptSegment, normalize_chunk_segments};
 use ut_core::transcript_quality::{QualityIssue, quality_issues, should_accept_recovery};
 use ut_core::word_timing::{WordTiming, segment_interval_json};
 
-use super::live::tail_chars;
 use super::{AppController, locked};
+use crate::asr::{TranscribeRequest, encode_pcm16_to_wav};
 use crate::history_store::TranscriptHistoryStore;
 use crate::media::{convert_media_to_wav, decode_media_to_pcm16_file};
-use crate::whisper::{TranscribeRequest, encode_pcm16_to_wav};
 use crate::xpu_worker::{XpuStage, run_xpu_stage};
 
 const MAX_ATTEMPTS: usize = 3;
-const PROMPT_CHARS: usize = 500;
 const OVERLAP_WORDS: usize = 40;
 const ISOLATION_PROGRESS: u32 = 48;
 const RATE: usize = ProcessDefaults::SAMPLE_RATE as usize;
@@ -141,7 +139,7 @@ impl AppController {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 path,
                 language: language.clone(),
-                model: cfg.model_size.clone(),
+                model: AsrModel::Full.id().to_string(),
                 song_mode: request.song_mode,
                 isolate_vocals: request.song_mode && request.isolate_vocals,
                 origin: "batch".to_string(),
@@ -175,7 +173,7 @@ impl AppController {
             id: uuid::Uuid::new_v4().simple().to_string(),
             path: audio,
             language,
-            model: cfg.model_size,
+            model: AsrModel::Full.id().to_string(),
             song_mode: false,
             isolate_vocals: false,
             origin: "recovery".to_string(),
@@ -296,7 +294,7 @@ impl AppController {
         // A cancelled request may still be running on the GPU: free it if nobody else is using it.
         if cancel.is_cancelled() {
             let ctrl = Arc::clone(&self);
-            let stopped = tokio::task::spawn_blocking(move || ctrl.whisper.stop_unused()).await;
+            let stopped = tokio::task::spawn_blocking(move || ctrl.asr.stop_unused()).await;
             if let Ok(Err(e)) = stopped {
                 self.notify_error(e);
             }
@@ -310,13 +308,12 @@ impl AppController {
         cancel: &CancellationToken,
     ) -> Result<(), String> {
         let cfg = Settings {
-            model_size: job.model.clone(),
             language: job.language.clone(),
             ..self.settings()
         };
         let session_id = self.history.create_session(
             "file",
-            &cfg.model_size,
+            &job.model,
             &job.language,
             &job.origin,
             &job.path.to_string_lossy(),
@@ -350,7 +347,7 @@ impl AppController {
 
         self.set_file_stage(&job.id, &session_id, "preparing_backend");
         let vad = cfg.vad_filter && !job.song_mode;
-        let _user = self.file_backend(&cfg, vad, cancel).await?;
+        let _user = self.file_backend(vad, cancel).await?;
         self.set_file_stage(&job.id, &session_id, "running");
         self.update_file_job(&job.id, |j| j.progress = start_progress);
         FileRun {
@@ -363,23 +360,20 @@ impl AppController {
         .await
     }
 
-    /// Dictation must not have its server restarted: next to it a File runs only on the same model
-    /// and VAD mode.
+    /// Files need the full model. Dictation must not have its server restarted: next to it a File
+    /// runs only if the full model is already loaded, whatever its VAD mode.
     async fn file_backend(
         &self,
-        cfg: &Settings,
         vad: bool,
         cancel: &CancellationToken,
-    ) -> Result<crate::whisper::WhisperUser, String> {
-        if self.is_dictating() && !self.whisper.is_external() {
-            let same_model = self.whisper.is_running()
-                && self.whisper.loaded_model()
-                    == self.whisper_models.cached_model_path(&cfg.model_size);
-            if !same_model || self.whisper.server_vad_enabled() != vad {
-                return Err("Termina la dettatura: questo file richiede una configurazione diversa di Whisper.".to_string());
-            }
+    ) -> Result<crate::asr::AsrUser, String> {
+        let dictating = self.is_dictating();
+        if music_needs_engine_without_vad(dictating, vad, self.asr.server_vad_enabled()) {
+            return Err(
+                "Termina la dettatura: la modalità musica richiede il motore senza VAD".to_string(),
+            );
         }
-        self.ensure_backend(cfg, vad, self.is_dictating(), true, cancel)
+        self.ensure_backend(Some(AsrModel::Full), vad, dictating, true, cancel)
             .await
     }
 
@@ -414,10 +408,9 @@ impl AppController {
                 stage: "demucs",
                 source: &mix,
                 work_dir: &stage_dir,
-                models_dir: &self.paths.english_models_dir,
+                models_dir: &self.paths.meeting_models_dir,
                 diarization_models: None,
                 speakers: 0,
-                language: &job.language,
                 logs_dir: &logs,
             },
             &self.gpu_guard,
@@ -444,7 +437,7 @@ impl AppController {
     }
 }
 
-async fn decode_pcm(
+pub(super) async fn decode_pcm(
     input: PathBuf,
     output: PathBuf,
     cancel: &CancellationToken,
@@ -484,13 +477,12 @@ impl FileRun<'_> {
                 .and_then(|_| file.read_exact(&mut pcm))
                 .map_err(|e| format!("Lettura audio fallita: {e}"))?;
             let chunk_start_s = offset as f64 / RATE as f64;
-            let prompt = tail_chars(&previous, PROMPT_CHARS);
-            let (mut text, raw_segments) = self.checked_chunk(&pcm, &prompt, chunk_start_s).await?;
+            let (mut text, raw_segments) = self.checked_chunk(&pcm, chunk_start_s).await?;
             if self.job.song_mode {
                 text = deduplicate_text(&text, true);
             }
             let segments = normalize_chunk_segments(
-                &parse_whisper_segments(&raw_segments),
+                &parse_asr_segments(&raw_segments),
                 chunk_start_s,
                 last_end,
             );
@@ -538,22 +530,17 @@ impl FileRun<'_> {
         }
     }
 
-    async fn request(
-        &self,
-        pcm: &[u8],
-        prompt: Option<&str>,
-    ) -> Result<(String, Vec<Value>), String> {
+    async fn request(&self, pcm: &[u8]) -> Result<(String, Vec<Value>), String> {
         let wav = encode_pcm16_to_wav(pcm, ProcessDefaults::SAMPLE_RATE);
         let mut last_error = String::new();
         for attempt in 0..MAX_ATTEMPTS {
             let reply = self
                 .ctrl
-                .whisper
+                .asr
                 .transcribe(
                     TranscribeRequest {
                         wav: wav.clone(),
                         language: &self.job.language,
-                        prompt,
                         verbose: true,
                         priority: InferencePriority::Batch,
                         timeout: Duration::from_secs_f64(
@@ -567,7 +554,7 @@ impl FileRun<'_> {
                 Ok(r) => return Ok((r.text().to_string(), r.segments())),
                 Err(e) => last_error = e,
             }
-            if self.cancel.is_cancelled() || !self.ctrl.whisper.is_running() {
+            if self.cancel.is_cancelled() || !self.ctrl.asr.is_running() {
                 break;
             }
             if attempt + 1 < MAX_ATTEMPTS {
@@ -580,16 +567,13 @@ impl FileRun<'_> {
         Err(format!("tratto non trascritto: {last_error}"))
     }
 
-    /// One chunk plus, when it looks wrong, a single bounded retry with short prompt-free windows.
+    /// One chunk plus, when it looks wrong, a single bounded retry with short windows.
     async fn checked_chunk(
         &self,
         pcm: &[u8],
-        prompt: &str,
         chunk_start_s: f64,
     ) -> Result<(String, Vec<Value>), String> {
-        let (text, segments) = self
-            .request(pcm, (!prompt.is_empty()).then_some(prompt))
-            .await?;
+        let (text, segments) = self.request(pcm).await?;
         if self.job.song_mode {
             return Ok((text, segments));
         }
@@ -684,7 +668,7 @@ impl FileRun<'_> {
         for position in (0..total).step_by(RECOVERY_WINDOW) {
             let start = position.saturating_sub(RECOVERY_CONTEXT);
             let end = (position + RECOVERY_WINDOW).min(total);
-            match self.request(&pcm[start * 2..end * 2], None).await {
+            match self.request(&pcm[start * 2..end * 2]).await {
                 Ok((text, segments)) => {
                     let timed: String = segments
                         .iter()
@@ -695,7 +679,7 @@ impl FileRun<'_> {
                     }
                     let committed = result.segments.iter().map(|s| s.end).fold(0.0, f64::max);
                     result.segments.extend(normalize_chunk_segments(
-                        &parse_whisper_segments(&segments),
+                        &parse_asr_segments(&segments),
                         start as f64 / RATE as f64,
                         committed,
                     ));
@@ -724,7 +708,7 @@ fn compact(text: &str) -> String {
     text.split_whitespace().collect()
 }
 
-pub(super) fn parse_whisper_segments(raw: &[Value]) -> Vec<TranscriptSegment> {
+pub(super) fn parse_asr_segments(raw: &[Value]) -> Vec<TranscriptSegment> {
     raw.iter()
         .filter_map(|value| {
             let text = value.get("text")?.as_str()?.trim();
@@ -752,6 +736,11 @@ pub(super) fn parse_whisper_segments(raw: &[Value]) -> Vec<TranscriptSegment> {
             })
         })
         .collect()
+}
+
+/// During a dictation the running engine keeps its mode: a VAD would cut the music out.
+fn music_needs_engine_without_vad(dictating: bool, vad: bool, server_vad: bool) -> bool {
+    dictating && !vad && server_vad
 }
 
 #[cfg(test)]
@@ -922,5 +911,13 @@ mod tests {
         let id = jobs[0].session_id.as_ref().unwrap();
         assert_eq!(f.ctrl.history.get_session(id).unwrap().source, "recovery");
         f.ctrl.delete_recovery(&inside).unwrap();
+    }
+
+    #[test]
+    fn music_waits_for_a_dictation_that_holds_a_vad_engine() {
+        assert!(music_needs_engine_without_vad(true, false, true));
+        assert!(!music_needs_engine_without_vad(true, false, false));
+        assert!(!music_needs_engine_without_vad(true, true, true));
+        assert!(!music_needs_engine_without_vad(false, false, true));
     }
 }
